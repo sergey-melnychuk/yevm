@@ -758,10 +758,20 @@ impl Evm {
         let base = stack.as_mut_ptr();
         let memory = &mut self.memory;
         // The jump table, analysed here unless the executor set it (code nearly always jumps).
-        let jumpdests: &[u8] = &self
+        let table: &JumpTable = self
             .jumpdests
-            .get_or_insert_with(|| Arc::new(JumpTable::new(code)))
-            .0;
+            .get_or_insert_with(|| Arc::new(JumpTable::new(code)));
+        let jumpdests: &[u8] = &table.bits;
+        // The code with zero bytes after it. The table is the analysis of this code (shared only
+        // by frames running code with the same hash), so `padded` starts with `code`.
+        let padded: &[u8] = &table.padded;
+        debug_assert!(padded.len() == code.len() + JumpTable::PADDING && padded.starts_with(code));
+        // In the loop `pc` stays at most 32 past the end of the code (a PUSH32 at its last byte),
+        // so that it, and the PUSH data after it, index within `padded`. A frame never enters
+        // past the end (the generic path stops there), but this keeps it a local invariant.
+        if self.pc > code.len() || padded.len() != code.len() + JumpTable::PADDING {
+            return Fast::Generic;
+        }
         let refund = &mut self.gas.refund;
         let head: &Head = &self.head;
         let spec = head.spec;
@@ -853,7 +863,10 @@ impl Evm {
         macro_rules! jump_target {
             ($dst:expr) => {{
                 let dst = usize::try_from($dst).unwrap_or(usize::MAX);
-                if !jumpdests.get(dst / 8).is_some_and(|bits| bits & (1 << (dst % 8)) != 0) {
+                if !jumpdests
+                    .get(dst / 8)
+                    .is_some_and(|bits| bits & (1 << (dst % 8)) != 0)
+                {
                     break Fast::Halt(HaltReason::BadJump(dst));
                 }
                 dst
@@ -872,16 +885,11 @@ impl Evm {
             ($n:literal) => {{
                 charge!(3);
                 const N: usize = $n;
-                let lo = pc + 1;
-                let value = if let Some(data) = code.get(lo..lo + N) {
-                    push_value::<N>(data)
-                } else {
-                    let data = code.get(lo..).unwrap_or_default();
-                    let mut bytes = [0u8; 32];
-                    bytes[32 - N..32 - N + data.len()].copy_from_slice(data);
-                    U256::from_be_bytes(bytes)
-                };
-                push!(value);
+                // SAFETY: the PUSH is at `pc < code.len()` (the bytes after the code are zero),
+                // so its data ends at most 32 bytes past the code, within `padded`; past the end
+                // of the code it reads zeros, as the zero-padded immediate is defined.
+                let data = unsafe { &*padded.as_ptr().add(pc + 1).cast::<[u8; N]>() };
+                push!(push_value::<N>(data));
                 pc += N + 1;
             }};
         }
@@ -947,9 +955,9 @@ impl Evm {
             if COUNT && *steps >= limit {
                 break Fast::Limit;
             }
-            let Some(&op) = code.get(pc) else {
-                break Fast::Generic;
-            };
+            // SAFETY: `pc <= code.len() + 32 < padded.len()`, see above: past the end of the code
+            // the loop reads only zero (STOP) bytes, which leave it.
+            let op = unsafe { *padded.get_unchecked(pc) };
             if COUNT {
                 *steps += 1;
             }
@@ -1698,9 +1706,26 @@ pub fn mem_check(offset: usize, size: usize) -> EvmResult<()> {
 /// bit per code byte, least significant bit first (bit `pc % 8` of byte `pc / 8` is set for a
 /// `JUMPDEST` at `pc`), the layout evm2 (and reth's stored bytecode) uses.
 #[derive(Debug)]
-pub struct JumpTable(Box<[u8]>);
+pub struct JumpTable {
+    /// One bit per code byte, set at each `JUMPDEST` instruction.
+    bits: Box<[u8]>,
+    /// The code followed by [`JumpTable::PADDING`] zero (STOP) bytes, so that [`Evm::fast_run`]
+    /// reads opcodes and PUSH data without bound checks.
+    padded: Box<[u8]>,
+}
 
 impl JumpTable {
+    /// Zero bytes after the code in `padded`: the most a PUSH32 at the last byte reads past it,
+    /// plus the opcode at the position after that.
+    const PADDING: usize = 33;
+
+    fn padded(code: &[u8]) -> Box<[u8]> {
+        let mut padded = Vec::with_capacity(code.len() + Self::PADDING);
+        padded.extend_from_slice(code);
+        padded.resize(code.len() + Self::PADDING, 0);
+        padded.into()
+    }
+
     /// Analyses `code`, skipping the immediate data of PUSH1-PUSH32.
     pub fn new(code: &[u8]) -> Self {
         const JUMPDEST: u8 = 0x5B;
@@ -1717,18 +1742,24 @@ impl JumpTable {
                 pc += usize::from(op - PUSH1) + 1;
             }
         }
-        Self(bits.into())
+        Self {
+            bits: bits.into(),
+            padded: Self::padded(code),
+        }
     }
 
-    /// A table from a finished analysis in the same layout (evm2's SIMD one, or reth's stored
-    /// table).
-    pub fn from_bitmap(bitmap: &[u8]) -> Self {
-        Self(bitmap.into())
+    /// A table of `code` from a finished analysis of it in the same layout (evm2's SIMD one, or
+    /// reth's stored table).
+    pub fn from_bitmap(bitmap: &[u8], code: &[u8]) -> Self {
+        Self {
+            bits: bitmap.into(),
+            padded: Self::padded(code),
+        }
     }
 
     /// Returns whether `pc` is a `JUMPDEST` instruction.
     pub fn contains(&self, pc: usize) -> bool {
-        self.0
+        self.bits
             .get(pc / 8)
             .is_some_and(|bits| bits & (1 << (pc % 8)) != 0)
     }
@@ -1737,7 +1768,7 @@ impl JumpTable {
 /// The word a PUSHn pushes for its `N` (at most 32) immediate bytes, built limb by limb from
 /// big-endian 8-byte loads rather than through a padded buffer.
 #[inline(always)]
-fn push_value<const N: usize>(data: &[u8]) -> U256 {
+fn push_value<const N: usize>(data: &[u8; N]) -> U256 {
     let mut limbs = [0u64; 4];
     let mut i = 0;
     while i < N.div_ceil(8) {
@@ -1768,7 +1799,12 @@ mod tests {
             let data: Vec<u8> = (1..=N as u8).map(|b| b.wrapping_mul(37)).collect();
             let mut bytes = [0u8; 32];
             bytes[32 - N..].copy_from_slice(&data);
-            assert_eq!(push_value::<N>(&data), U256::from_be_bytes(bytes), "PUSH{N}");
+            let data: [u8; N] = data.try_into().unwrap();
+            assert_eq!(
+                push_value::<N>(&data),
+                U256::from_be_bytes(bytes),
+                "PUSH{N}"
+            );
         }
         check::<1>();
         check::<7>();
@@ -1818,7 +1854,7 @@ mod tests {
         for pc in (0..code.len()).filter(|&pc| analysed.contains(pc)) {
             bitmap[pc / 8] |= 1 << (pc % 8);
         }
-        let table = JumpTable::from_bitmap(&bitmap);
+        let table = JumpTable::from_bitmap(&bitmap, &code);
         for pc in 0..80 {
             assert_eq!(table.contains(pc), analysed.contains(pc), "pc {pc}");
         }

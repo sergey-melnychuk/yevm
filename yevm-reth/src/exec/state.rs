@@ -428,8 +428,10 @@ impl State for DbState<'_, '_> {
                 .filter(|bytecode| bytecode.original_byte_slice().len() == code.len())
                 .and_then(|bytecode| bytecode.legacy_jump_table());
             match stored {
-                Some(table) => JumpTable::from_bitmap(table.as_slice()),
-                None => JumpTable::from_bitmap(evm2::bytecode::analyze_legacy(code).as_slice()),
+                Some(table) => JumpTable::from_bitmap(table.as_slice(), code),
+                None => {
+                    JumpTable::from_bitmap(evm2::bytecode::analyze_legacy(code).as_slice(), code)
+                }
             }
         })
     }
