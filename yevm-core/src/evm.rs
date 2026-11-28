@@ -82,6 +82,10 @@ enum Fast {
     Limit,
     /// The next instruction must go through [`Evm::step`].
     Generic,
+    /// Like [`Fast::Generic`], at a STOP or SELFDESTRUCT: a separate variant only so that these
+    /// two get their own arms, the opcode `match` then spans every byte, and its jump table needs
+    /// no range check.
+    Edge,
 }
 
 pub enum StepResult {
@@ -703,7 +707,7 @@ impl Evm {
                 match fast {
                     Fast::Halt(reason) => return Ok((StepResult::Halt(reason), steps)),
                     Fast::Limit => return Ok((StepResult::Ok, steps)),
-                    Fast::Generic => {}
+                    Fast::Generic | Fast::Edge => {}
                 }
             }
             if steps >= limit {
@@ -893,8 +897,10 @@ impl Evm {
             ($n:literal) => {{
                 charge!(3);
                 let len = operands!($n + 1);
-                // SAFETY: both are below `sp`.
-                unsafe { core::ptr::swap(base.add(len - 1), base.add(len - 1 - $n)) };
+                // Through registers rather than `ptr::swap`'s temporary on the frame.
+                let (top, other) = (at!(len - 1), at!(len - 1 - $n));
+                put!(len - 1, other);
+                put!(len - 1 - $n, top);
                 pc += 1;
             }};
         }
@@ -905,6 +911,15 @@ impl Evm {
                     *steps -= 1;
                 }
                 break Fast::Generic;
+            }};
+        }
+        // Like `generic!`, as `Fast::Edge`.
+        macro_rules! edge {
+            () => {{
+                if COUNT {
+                    *steps -= 1;
+                }
+                break Fast::Edge;
             }};
         }
         // Pushes a value of the call or block environment, for 2 gas.
@@ -939,6 +954,7 @@ impl Evm {
                 *steps += 1;
             }
             match op {
+                0x00 | 0xFF => edge!(),
                 0x01 => binary!(3, |a, b| a.wrapping_add(b)),
                 0x02 => binary!(5, |a, b| a.wrapping_mul(b)),
                 0x03 => binary!(3, |a, b| a.wrapping_sub(b)),
