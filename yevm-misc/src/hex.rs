@@ -1,7 +1,69 @@
 use std::fmt;
 
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone)]
 pub struct Hex<const N: usize>([u8; N]);
+
+/// The word of `bytes` at `i`, in native byte order (for equality) or big-endian (for order).
+#[inline(always)]
+fn word<const N: usize>(bytes: &[u8; N], i: usize, be: bool) -> u64 {
+    let word: [u8; 8] = bytes[i..i + 8].try_into().expect("8 bytes");
+    if be {
+        u64::from_be_bytes(word)
+    } else {
+        u64::from_ne_bytes(word)
+    }
+}
+
+// Equality and order go a word at a time: on 20- and 32-byte values (addresses, words) the
+// derived ones call `memcmp`, which costs more than the comparison itself.
+impl<const N: usize> PartialEq for Hex<N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (&self.0, &other.0);
+        let mut diff = 0u64;
+        let mut i = 0;
+        while i + 8 <= N {
+            diff |= word(a, i, false) ^ word(b, i, false);
+            i += 8;
+        }
+        while i < N {
+            diff |= u64::from(a[i] ^ b[i]);
+            i += 1;
+        }
+        diff == 0
+    }
+}
+
+impl<const N: usize> Eq for Hex<N> {}
+
+impl<const N: usize> Ord for Hex<N> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (a, b) = (&self.0, &other.0);
+        let mut i = 0;
+        while i + 8 <= N {
+            let (x, y) = (word(a, i, true), word(b, i, true));
+            if x != y {
+                return x.cmp(&y);
+            }
+            i += 8;
+        }
+        while i < N {
+            if a[i] != b[i] {
+                return a[i].cmp(&b[i]);
+            }
+            i += 1;
+        }
+        std::cmp::Ordering::Equal
+    }
+}
+
+impl<const N: usize> PartialOrd for Hex<N> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 // The bytes alone: every value has the same length, so the length prefix that hashing a slice
 // adds carries no information and costs a hasher call per key.
@@ -306,6 +368,38 @@ pub const fn parse<const N: usize>(s: &str) -> [u8; N] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Word-wise equality and order agree with byte-wise comparison of the arrays.
+    fn check_order<const N: usize>(seed: &mut u64) {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            // Few distinct byte values, so that equal prefixes are common.
+            (*seed % 3) as u8
+        };
+        for _ in 0..2000 {
+            let a: [u8; N] = std::array::from_fn(|_| next());
+            let mut b = a;
+            if N > 0 && next() != 0 {
+                let i = usize::from(next()) * N / 3;
+                b[i] = next();
+            }
+            let (x, y) = (Hex::new(a), Hex::new(b));
+            assert_eq!(x == y, a == b);
+            assert_eq!(x.cmp(&y), a.cmp(&b));
+            assert_eq!(x.partial_cmp(&y), a.partial_cmp(&b));
+        }
+    }
+
+    #[test]
+    fn word_wise_comparison_matches_bytes() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        check_order::<3>(&mut seed);
+        check_order::<8>(&mut seed);
+        check_order::<20>(&mut seed);
+        check_order::<32>(&mut seed);
+    }
 
     #[test]
     fn as_u64_saturating_caps_large_values() {

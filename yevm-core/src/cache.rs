@@ -237,6 +237,17 @@ impl Cache {
         self.total_fetch_millis = 0.0;
     }
 
+    /// Drops the jump tables and replaced code that [`Self::clear`] keeps once there are more
+    /// than `max` of either, for a cache reused for long.
+    pub fn bound_code_caches(&mut self, max: usize) {
+        if self.jump_tables.len() > max {
+            self.jump_tables.clear();
+        }
+        if self.codes.len() > max {
+            self.codes.clear();
+        }
+    }
+
     /// Journals a state change: as `undo` when no trace is recorded, otherwise as `event`.
     fn journal(&mut self, undo: Revert, event: impl FnOnce() -> Event) {
         if self.records_trace() {

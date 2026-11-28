@@ -124,6 +124,40 @@ pub struct YevmEvm<'a> {
     inspector: Option<Box<dyn Inspector<BaseEvmTypes> + 'a>>,
 }
 
+/// The journal of the last EVM dropped on a thread, for the next one: it keeps its allocations
+/// and the jump tables of the code it ran (blocks execute one after another on a thread).
+mod spare {
+    use core::cell::RefCell;
+    use yevm_core::cache::Cache;
+
+    /// Jump tables (and replaced code) kept at most, by code hash.
+    const CODES: usize = 1 << 14;
+
+    thread_local! {
+        static SPARE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn take() -> Cache {
+        SPARE
+            .try_with(|spare| spare.borrow_mut().take())
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn keep(mut cache: Cache) {
+        cache.clear();
+        cache.bound_code_caches(CODES);
+        let _ = SPARE.try_with(|spare| *spare.borrow_mut() = Some(cache));
+    }
+}
+
+impl Drop for YevmEvm<'_> {
+    fn drop(&mut self) {
+        spare::keep(core::mem::take(&mut self.cache));
+    }
+}
+
 impl core::fmt::Debug for YevmEvm<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("YevmEvm")
@@ -135,7 +169,7 @@ impl core::fmt::Debug for YevmEvm<'_> {
 impl<'a> YevmEvm<'a> {
     /// Creates an EVM over `db` in the environment `env`.
     pub fn new(db: impl DynDatabase + 'a, env: EthEvmEnv) -> Self {
-        let mut cache = Cache::new();
+        let mut cache = spare::take();
         cache.set_journal_only(true);
         cache.set_chain_id(env.version.chain_id);
         Self {
