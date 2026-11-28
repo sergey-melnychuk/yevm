@@ -746,13 +746,18 @@ impl Evm {
         let mut pc = self.pc;
         let stack = &mut self.stack;
         let mut sp = stack.len();
-        let mut cap = stack.capacity().min(Self::STACK_SIZE_LIMIT);
-        let mut base = stack.as_mut_ptr();
+        // Room for the whole stack up front (pooled stacks already have it), so a push checks
+        // only the stack limit and the stack never moves.
+        if stack.capacity() < Self::STACK_SIZE_LIMIT {
+            stack.reserve_exact(Self::STACK_SIZE_LIMIT - sp);
+        }
+        let base = stack.as_mut_ptr();
         let memory = &mut self.memory;
         // The jump table, analysed here unless the executor set it (code nearly always jumps).
-        let jumpdests: &JumpTable = self
+        let jumpdests: &[u8] = &self
             .jumpdests
-            .get_or_insert_with(|| Arc::new(JumpTable::new(code)));
+            .get_or_insert_with(|| Arc::new(JumpTable::new(code)))
+            .0;
         let refund = &mut self.gas.refund;
         let head: &Head = &self.head;
         let spec = head.spec;
@@ -780,7 +785,7 @@ impl Evm {
                 sp
             }};
         }
-        // The word at `index` (below `sp`), and writing one (at or below `sp`, within `cap`).
+        // The word at `index` (below `sp`), and writing one (at or below `sp`, below the limit).
         macro_rules! at {
             ($index:expr) => {
                 // SAFETY: callers index below `sp`, which is within the initialized words.
@@ -790,7 +795,8 @@ impl Evm {
         macro_rules! put {
             ($index:expr, $value:expr) => {{
                 let value: U256 = $value;
-                // SAFETY: callers write at most at `sp`, which is below `cap`.
+                // SAFETY: callers write at most at `sp`, which is below the stack limit, within the
+                // capacity reserved above.
                 unsafe { base.add($index).write(value) }
             }};
         }
@@ -819,15 +825,8 @@ impl Evm {
         macro_rules! push {
             ($value:expr) => {{
                 let value: U256 = $value;
-                if sp == cap {
-                    if sp >= Self::STACK_SIZE_LIMIT {
-                        break Fast::Halt(HaltReason::StackOverflow);
-                    }
-                    // SAFETY: the words below `sp` are initialized.
-                    unsafe { stack.set_len(sp) };
-                    stack.reserve((2 * sp).clamp(64, Self::STACK_SIZE_LIMIT) - sp);
-                    cap = stack.capacity().min(Self::STACK_SIZE_LIMIT);
-                    base = stack.as_mut_ptr();
+                if sp >= Self::STACK_SIZE_LIMIT {
+                    break Fast::Halt(HaltReason::StackOverflow);
                 }
                 put!(sp, value);
                 sp += 1;
@@ -850,7 +849,7 @@ impl Evm {
         macro_rules! jump_target {
             ($dst:expr) => {{
                 let dst = usize::try_from($dst).unwrap_or(usize::MAX);
-                if dst == usize::MAX || !jumpdests.contains(dst) {
+                if !jumpdests.get(dst / 8).is_some_and(|bits| bits & (1 << (dst % 8)) != 0) {
                     break Fast::Halt(HaltReason::BadJump(dst));
                 }
                 dst
@@ -871,16 +870,7 @@ impl Evm {
                 const N: usize = $n;
                 let lo = pc + 1;
                 let value = if let Some(data) = code.get(lo..lo + N) {
-                    if N <= 8 {
-                        U256::from(
-                            data.iter()
-                                .fold(0u64, |word, &byte| (word << 8) | u64::from(byte)),
-                        )
-                    } else {
-                        let mut bytes = [0u8; 32];
-                        bytes[32 - N..].copy_from_slice(data);
-                        U256::from_be_bytes(bytes)
-                    }
+                    push_value::<N>(data)
                 } else {
                     let data = code.get(lo..).unwrap_or_default();
                     let mut bytes = [0u8; 32];
@@ -1728,6 +1718,26 @@ impl JumpTable {
     }
 }
 
+/// The word a PUSHn pushes for its `N` (at most 32) immediate bytes, built limb by limb from
+/// big-endian 8-byte loads rather than through a padded buffer.
+#[inline(always)]
+fn push_value<const N: usize>(data: &[u8]) -> U256 {
+    let mut limbs = [0u64; 4];
+    let mut i = 0;
+    while i < N.div_ceil(8) {
+        let end = N - 8 * i;
+        limbs[i] = if end >= 8 {
+            u64::from_be_bytes(data[end - 8..end].try_into().unwrap_or_default())
+        } else {
+            data[..end]
+                .iter()
+                .fold(0u64, |word, &byte| (word << 8) | u64::from(byte))
+        };
+        i += 1;
+    }
+    U256::from_limbs(limbs)
+}
+
 fn is_jump(op: u8) -> bool {
     op == 0x56 || op == 0x57
 }
@@ -1735,6 +1745,24 @@ fn is_jump(op: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_values_match_padded_big_endian() {
+        fn check<const N: usize>() {
+            let data: Vec<u8> = (1..=N as u8).map(|b| b.wrapping_mul(37)).collect();
+            let mut bytes = [0u8; 32];
+            bytes[32 - N..].copy_from_slice(&data);
+            assert_eq!(push_value::<N>(&data), U256::from_be_bytes(bytes), "PUSH{N}");
+        }
+        check::<1>();
+        check::<7>();
+        check::<8>();
+        check::<9>();
+        check::<16>();
+        check::<20>();
+        check::<31>();
+        check::<32>();
+    }
 
     #[test]
     fn pending_warm_ups_are_warm() {
