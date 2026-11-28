@@ -749,7 +749,10 @@ impl Evm {
         let mut cap = stack.capacity().min(Self::STACK_SIZE_LIMIT);
         let mut base = stack.as_mut_ptr();
         let memory = &mut self.memory;
-        let jumpdests = &mut self.jumpdests;
+        // The jump table, analysed here unless the executor set it (code nearly always jumps).
+        let jumpdests: &JumpTable = self
+            .jumpdests
+            .get_or_insert_with(|| Arc::new(JumpTable::new(code)));
         let refund = &mut self.gas.refund;
         let head: &Head = &self.head;
         let spec = head.spec;
@@ -847,8 +850,7 @@ impl Evm {
         macro_rules! jump_target {
             ($dst:expr) => {{
                 let dst = usize::try_from($dst).unwrap_or(usize::MAX);
-                let table = jumpdests.get_or_insert_with(|| Arc::new(JumpTable::new(code)));
-                if dst == usize::MAX || !table.contains(dst) {
+                if dst == usize::MAX || !jumpdests.contains(dst) {
                     break Fast::Halt(HaltReason::BadJump(dst));
                 }
                 dst

@@ -65,11 +65,26 @@ impl<const N: usize> PartialOrd for Hex<N> {
     }
 }
 
-// The bytes alone: every value has the same length, so the length prefix that hashing a slice
-// adds carries no information and costs a hasher call per key.
+// The bytes alone (every value has the same length, so a length prefix carries nothing), fed a
+// word at a time: hashers inline fixed-size writes, while a 32-byte slice takes their general
+// out-of-line path, about three times slower for the keys of storage maps.
 impl<const N: usize> std::hash::Hash for Hex<N> {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write(&self.0);
+        let mut i = 0;
+        while i + 8 <= N {
+            state.write_u64(word(&self.0, i, false));
+            i += 8;
+        }
+        if i + 4 <= N {
+            let tail: [u8; 4] = self.0[i..i + 4].try_into().expect("4 bytes");
+            state.write_u32(u32::from_ne_bytes(tail));
+            i += 4;
+        }
+        while i < N {
+            state.write_u8(self.0[i]);
+            i += 1;
+        }
     }
 }
 
