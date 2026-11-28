@@ -696,9 +696,9 @@ impl Evm {
         loop {
             if fast {
                 let fast = if limit == u64::MAX {
-                    self.fast_run::<false>(ctx, call, limit, &mut steps)
+                    self.fast_run::<false, _>(ctx, call, state, limit, &mut steps)
                 } else {
-                    self.fast_run::<true>(ctx, call, limit, &mut steps)
+                    self.fast_run::<true, _>(ctx, call, state, limit, &mut steps)
                 };
                 match fast {
                     Fast::Halt(reason) => return Ok((StepResult::Halt(reason), steps)),
@@ -717,21 +717,26 @@ impl Evm {
         }
     }
 
-    /// Executes the instructions starting at `pc` directly on the stack for as long as they are
-    /// stack, arithmetic, comparison, bitwise, memory, call-context, hashing or jump
-    /// instructions, which never read state, so they need none of the deferred effects that let
-    /// [`Self::step`] retry an instruction after a fetch. Mirrors the instructions in [`ops`]
+    /// Executes the instructions starting at `pc` directly on the stack, for as long as they are
+    /// not calls, creations, returns or halts. Instructions that read state (storage, transient
+    /// storage, balances, code sizes and hashes, logs) run here when the state holds what they
+    /// read; otherwise, and for their out-of-gas and static-call failures, they go to
+    /// [`Self::step`], whose deferred effects let an instruction be retried after a fetch. Runs
+    /// only without a recorded trace, so it emits no events. Mirrors the instructions in [`ops`]
     /// exactly. With `COUNT`, counts executed instructions in `steps`, up to `limit`; without
     /// it (no step limit) counts nothing.
     ///
-    /// The remaining gas is kept in a local and written back on exit.
+    /// The stack is used through a raw pointer, with its length and capacity in locals (the
+    /// capacity capped at the stack limit, so that a push checks one bound), and the remaining
+    /// gas in a local; both are written back on exit.
     ///
     /// Returns [`Fast::Generic`] at the first instruction it does not execute, with `pc` at it.
     #[inline(always)]
-    fn fast_run<const COUNT: bool>(
+    fn fast_run<const COUNT: bool, S: State>(
         &mut self,
         ctx: &Context,
         call: &Call,
+        state: &mut S,
         limit: u64,
         steps: &mut u64,
     ) -> Fast {
@@ -740,8 +745,20 @@ impl Evm {
         let mut remaining = self.gas.limit - self.gas.spent;
         let mut pc = self.pc;
         let stack = &mut self.stack;
+        let mut sp = stack.len();
+        let mut cap = stack.capacity().min(Self::STACK_SIZE_LIMIT);
+        let mut base = stack.as_mut_ptr();
         let memory = &mut self.memory;
         let jumpdests = &mut self.jumpdests;
+        let refund = &mut self.gas.refund;
+        let head: &Head = &self.head;
+        let spec = head.spec;
+        let amsterdam = spec.is(crate::Spec::Amsterdam);
+        let ret: &[u8] = &self.ret;
+        let chain_id = self.chain_id;
+        let gas_price = self.gas_price;
+        let blob_hashes: &[Int] = &self.blob_hashes;
+        let code_len = code.len();
 
         macro_rules! charge {
             ($gas:expr) => {{
@@ -754,11 +771,24 @@ impl Evm {
         }
         macro_rules! operands {
             ($n:expr) => {{
-                let len = stack.len();
-                if len < $n {
+                if sp < $n {
                     break Fast::Halt(HaltReason::StackUnderflow);
                 }
-                len
+                sp
+            }};
+        }
+        // The word at `index` (below `sp`), and writing one (at or below `sp`, within `cap`).
+        macro_rules! at {
+            ($index:expr) => {
+                // SAFETY: callers index below `sp`, which is within the initialized words.
+                unsafe { *base.add($index) }
+            };
+        }
+        macro_rules! put {
+            ($index:expr, $value:expr) => {{
+                let value: U256 = $value;
+                // SAFETY: callers write at most at `sp`, which is below `cap`.
+                unsafe { base.add($index).write(value) }
             }};
         }
         // Replaces the top two words with `f(top, second)`.
@@ -766,10 +796,10 @@ impl Evm {
             ($gas:expr, |$a:ident, $b:ident| $result:expr) => {{
                 charge!($gas);
                 let len = operands!(2);
-                let $a = stack[len - 1];
-                let $b = stack[len - 2];
-                stack[len - 2] = $result;
-                stack.truncate(len - 1);
+                let $a = at!(len - 1);
+                let $b = at!(len - 2);
+                put!(len - 2, $result);
+                sp = len - 1;
                 pc += 1;
             }};
         }
@@ -778,18 +808,26 @@ impl Evm {
             ($gas:expr, |$x:ident| $result:expr) => {{
                 charge!($gas);
                 let len = operands!(1);
-                let $x = stack[len - 1];
-                stack[len - 1] = $result;
+                let $x = at!(len - 1);
+                put!(len - 1, $result);
                 pc += 1;
             }};
         }
         macro_rules! push {
             ($value:expr) => {{
                 let value: U256 = $value;
-                if stack.len() >= Self::STACK_SIZE_LIMIT {
-                    break Fast::Halt(HaltReason::StackOverflow);
+                if sp == cap {
+                    if sp >= Self::STACK_SIZE_LIMIT {
+                        break Fast::Halt(HaltReason::StackOverflow);
+                    }
+                    // SAFETY: the words below `sp` are initialized.
+                    unsafe { stack.set_len(sp) };
+                    stack.reserve((2 * sp).clamp(64, Self::STACK_SIZE_LIMIT) - sp);
+                    cap = stack.capacity().min(Self::STACK_SIZE_LIMIT);
+                    base = stack.as_mut_ptr();
                 }
-                stack.push(value);
+                put!(sp, value);
+                sp += 1;
             }};
         }
         // Expands memory to cover `size` bytes at `offset` (checked by `memory_range`),
@@ -855,7 +893,7 @@ impl Evm {
             ($n:literal) => {{
                 charge!(3);
                 let len = operands!($n);
-                push!(stack[len - $n]);
+                push!(at!(len - $n));
                 pc += 1;
             }};
         }
@@ -863,8 +901,35 @@ impl Evm {
             ($n:literal) => {{
                 charge!(3);
                 let len = operands!($n + 1);
-                stack.swap(len - 1, len - 1 - $n);
+                // SAFETY: both are below `sp`.
+                unsafe { core::ptr::swap(base.add(len - 1), base.add(len - 1 - $n)) };
                 pc += 1;
+            }};
+        }
+        // Leaves the instruction at `pc` to the generic path (uncounted here).
+        macro_rules! generic {
+            () => {{
+                if COUNT {
+                    *steps -= 1;
+                }
+                break Fast::Generic;
+            }};
+        }
+        // Pushes a value of the call or block environment, for 2 gas.
+        macro_rules! env {
+            ($value:expr) => {{
+                charge!(2);
+                push!($value);
+                pc += 1;
+            }};
+        }
+        // The size of a memory range, or an out-of-memory halt.
+        macro_rules! copy_size {
+            ($size:expr) => {{
+                match usize::try_from($size) {
+                    Ok(size) if size <= Self::MEMORY_SIZE_LIMIT => size,
+                    _ => break Fast::Halt(HaltReason::OutOfMemory),
+                }
             }};
         }
         let flag = |b: bool| U256::from(b as u8);
@@ -926,7 +991,7 @@ impl Evm {
                 0x20 => {
                     charge!(30);
                     let len = operands!(2);
-                    let (offset, size) = (stack[len - 1], stack[len - 2]);
+                    let (offset, size) = (at!(len - 1), at!(len - 2));
                     let Some(size) = usize::try_from(size)
                         .ok()
                         .filter(|&size| size <= Self::MEMORY_SIZE_LIMIT)
@@ -947,8 +1012,8 @@ impl Evm {
                         expand!(offset, size);
                         alloy_primitives::keccak256(&memory[offset..offset + size])
                     };
-                    stack[len - 2] = U256::from_be_bytes(hash.0);
-                    stack.truncate(len - 1);
+                    put!(len - 2, U256::from_be_bytes(hash.0));
+                    sp = len - 1;
                     pc += 1;
                 }
                 // ADDRESS
@@ -991,59 +1056,58 @@ impl Evm {
                 0x50 => {
                     charge!(2);
                     let len = operands!(1);
-                    stack.truncate(len - 1);
+                    sp = len - 1;
                     pc += 1;
                 }
                 // MLOAD
                 0x51 => {
                     charge!(3);
                     let len = operands!(1);
-                    let offset = memory_range!(stack[len - 1], 32);
+                    let offset = memory_range!(at!(len - 1), 32);
                     expand!(offset, 32);
                     let mut bytes = [0u8; 32];
                     bytes.copy_from_slice(&memory[offset..offset + 32]);
-                    stack[len - 1] = U256::from_be_bytes(bytes);
+                    put!(len - 1, U256::from_be_bytes(bytes));
                     pc += 1;
                 }
                 // MSTORE
                 0x52 => {
                     charge!(3);
                     let len = operands!(2);
-                    let offset = memory_range!(stack[len - 1], 32);
+                    let offset = memory_range!(at!(len - 1), 32);
                     expand!(offset, 32);
-                    memory[offset..offset + 32]
-                        .copy_from_slice(&stack[len - 2].to_be_bytes::<32>());
-                    stack.truncate(len - 2);
+                    memory[offset..offset + 32].copy_from_slice(&at!(len - 2).to_be_bytes::<32>());
+                    sp = len - 2;
                     pc += 1;
                 }
                 // MSTORE8
                 0x53 => {
                     charge!(3);
                     let len = operands!(2);
-                    let offset = memory_range!(stack[len - 1], 1);
+                    let offset = memory_range!(at!(len - 1), 1);
                     expand!(offset, 1);
-                    memory[offset] = stack[len - 2].byte(0);
-                    stack.truncate(len - 2);
+                    memory[offset] = at!(len - 2).byte(0);
+                    sp = len - 2;
                     pc += 1;
                 }
                 // JUMP
                 0x56 => {
                     charge!(8);
                     let len = operands!(1);
-                    let dst = jump_target!(stack[len - 1]);
-                    stack.truncate(len - 1);
+                    let dst = jump_target!(at!(len - 1));
+                    sp = len - 1;
                     pc = dst;
                 }
                 // JUMPI
                 0x57 => {
                     charge!(10);
                     let len = operands!(2);
-                    if stack[len - 2].is_zero() {
+                    if at!(len - 2).is_zero() {
                         pc += 1;
                     } else {
-                        pc = jump_target!(stack[len - 1]);
+                        pc = jump_target!(at!(len - 1));
                     }
-                    stack.truncate(len - 2);
+                    sp = len - 2;
                 }
                 // PC
                 0x58 => {
@@ -1140,14 +1204,253 @@ impl Evm {
                 0x9D => swap_n!(14),
                 0x9E => swap_n!(15),
                 0x9F => swap_n!(16),
-                _ => {
-                    if COUNT {
-                        *steps -= 1;
+                0x05 => binary!(5, |a, b| sdiv(a, b)),
+                0x07 => binary!(5, |a, b| smod(a, b)),
+                // ADDMOD, MULMOD
+                0x08 | 0x09 => {
+                    charge!(8);
+                    let len = operands!(3);
+                    let (a, b, m) = (at!(len - 1), at!(len - 2), at!(len - 3));
+                    put!(
+                        len - 3,
+                        if op == 0x08 {
+                            a.add_mod(b, m)
+                        } else {
+                            a.mul_mod(b, m)
+                        }
+                    );
+                    sp = len - 2;
+                    pc += 1;
+                }
+                // EXP: 10 gas and 50 per byte of the exponent (EIP-160)
+                0x0A => {
+                    let len = operands!(2);
+                    let (a, b) = (at!(len - 1), at!(len - 2));
+                    let bytes = (256 - b.leading_zeros()).div_ceil(8) as i64;
+                    charge!(10 + 50 * bytes);
+                    put!(len - 2, a.pow(b));
+                    sp = len - 1;
+                    pc += 1;
+                }
+                // ORIGIN, GASPRICE, CODESIZE, RETURNDATASIZE and the block's fields
+                0x32 => env!(word(ctx.origin.to())),
+                0x38 => env!(U256::from(code_len)),
+                0x3A => env!(word(gas_price)),
+                0x3D => env!(U256::from(ret.len())),
+                0x41 => env!(word(head.coinbase.to())),
+                0x42 => env!(word(head.timestamp)),
+                0x43 => env!(word(head.number.to())),
+                0x44 => env!(word(head.prevrandao)),
+                0x45 => env!(word(head.gas_limit)),
+                0x46 => env!(word(chain_id)),
+                0x48 => env!(word(head.base_fee)),
+                // BLOBHASH
+                0x49 => unary!(3, |index| usize::try_from(index)
+                    .ok()
+                    .and_then(|i| blob_hashes.get(i))
+                    .map(|hash| word(*hash))
+                    .unwrap_or_default()),
+                // CALLDATACOPY, CODECOPY: zero-padded past the end of the source
+                0x37 | 0x39 => {
+                    charge!(3);
+                    let len = operands!(3);
+                    let (dest, offset, size) = (at!(len - 1), at!(len - 2), at!(len - 3));
+                    let size = copy_size!(size);
+                    let dest = if size == 0 {
+                        0
+                    } else {
+                        memory_range!(dest, size)
+                    };
+                    if size > 0 {
+                        expand!(dest, size);
                     }
-                    break Fast::Generic;
+                    charge!(3 * size.div_ceil(32) as i64);
+                    let source = if op == 0x37 { &call.data.0[..] } else { code };
+                    copy_padded(memory, dest, source, offset, size);
+                    sp = len - 3;
+                    pc += 1;
+                }
+                // RETURNDATACOPY: halts on a range past the end of the return data
+                0x3E => {
+                    charge!(3);
+                    let len = operands!(3);
+                    let (dest, offset, size) = (at!(len - 1), at!(len - 2), at!(len - 3));
+                    let size = copy_size!(size);
+                    let dest = if size == 0 {
+                        0
+                    } else {
+                        memory_range!(offset, size);
+                        memory_range!(dest, size)
+                    };
+                    let offset = match usize::try_from(offset) {
+                        Ok(offset)
+                            if offset.checked_add(size).is_some_and(|end| end <= ret.len()) =>
+                        {
+                            offset
+                        }
+                        _ => break Fast::Halt(HaltReason::BadCopyRange),
+                    };
+                    charge!(3 * size.div_ceil(32) as i64);
+                    if size > 0 {
+                        expand!(dest, size);
+                        memory[dest..dest + size].copy_from_slice(&ret[offset..offset + size]);
+                    }
+                    sp = len - 3;
+                    pc += 1;
+                }
+                // MCOPY
+                0x5E => {
+                    charge!(3);
+                    let len = operands!(3);
+                    let (dest, offset, size) = (at!(len - 1), at!(len - 2), at!(len - 3));
+                    let size = copy_size!(size);
+                    charge!(3 * size.div_ceil(32) as i64);
+                    if size > 0 {
+                        let dest = memory_range!(dest, size);
+                        let offset = memory_range!(offset, size);
+                        expand!(offset, size);
+                        expand!(dest, size);
+                        memory.copy_within(offset..offset + size, dest);
+                    }
+                    sp = len - 3;
+                    pc += 1;
+                }
+                // SLOAD of a slot the state holds (or loads without yielding)
+                0x54 => {
+                    let len = operands!(1);
+                    // Out-of-gas halts stay with the generic path, which charges before reading.
+                    if remaining < 2100 {
+                        generic!();
+                    }
+                    let key = int(at!(len - 1));
+                    let Some((val, cold)) = state.get_warm(&ctx.this, &key) else {
+                        generic!();
+                    };
+                    remaining -= if cold { 2100 } else { 100 };
+                    if amsterdam {
+                        state.access_key(&ctx.this, &key);
+                    }
+                    put!(len - 1, word(val));
+                    pc += 1;
+                }
+                // SSTORE before Amsterdam's state gas, outside static calls and above the stipend
+                0x55 => {
+                    if amsterdam || ctx.is_static || remaining <= 2300 {
+                        generic!();
+                    }
+                    let len = operands!(2);
+                    let (key, val) = (int(at!(len - 1)), int(at!(len - 2)));
+                    let Some((cur, org, cold)) = state.get_with_warmth(&ctx.this, &key) else {
+                        generic!();
+                    };
+                    let (mut gas, gas_refund) = crate::ops::store::sstore_gas(val, cur, org);
+                    if cold {
+                        gas += 2100;
+                    }
+                    if remaining < gas {
+                        generic!();
+                    }
+                    remaining -= gas;
+                    *refund += gas_refund;
+                    state.put_warm(&ctx.this, &key, val);
+                    sp = len - 2;
+                    pc += 1;
+                }
+                // TLOAD
+                0x5C => {
+                    charge!(100);
+                    let len = operands!(1);
+                    let val = state.tget(&ctx.this, &int(at!(len - 1)));
+                    put!(len - 1, word(val.unwrap_or_default()));
+                    pc += 1;
+                }
+                // TSTORE outside static calls
+                0x5D => {
+                    if ctx.is_static {
+                        generic!();
+                    }
+                    charge!(100);
+                    let len = operands!(2);
+                    state.tput(ctx.this, int(at!(len - 1)), int(at!(len - 2)));
+                    sp = len - 2;
+                    pc += 1;
+                }
+                // BALANCE, EXTCODESIZE, EXTCODEHASH of an account the state holds
+                0x31 | 0x3B | 0x3F => {
+                    let len = operands!(1);
+                    let acc: Acc = int(at!(len - 1)).to();
+                    let value = match op {
+                        0x31 => state.balance(&acc).map(word),
+                        0x3B => state.code_size(&acc).map(U256::from),
+                        _ => state.acc(&acc).map(|account| word(code_hash(&account))),
+                    };
+                    let Some(value) = value else {
+                        generic!();
+                    };
+                    let cold = state.is_cold_acc(&acc);
+                    // EIP-8038 (Amsterdam): reading the code costs another warm access.
+                    let warm = if op == 0x3B && spec.state_gas() {
+                        200
+                    } else {
+                        100
+                    };
+                    let gas = warm + if cold { spec.cold_account_extra() } else { 0 };
+                    if remaining < gas {
+                        generic!();
+                    }
+                    remaining -= gas;
+                    if cold {
+                        state.warm_acc(&acc);
+                    }
+                    if amsterdam {
+                        state.access(&acc);
+                    }
+                    put!(len - 1, value);
+                    pc += 1;
+                }
+                // SELFBALANCE
+                0x47 => {
+                    let Some(balance) = state.balance(&ctx.this) else {
+                        generic!();
+                    };
+                    charge!(5);
+                    if amsterdam {
+                        state.access(&ctx.this);
+                    }
+                    push!(word(balance));
+                    pc += 1;
+                }
+                // LOG0..LOG4 outside static calls
+                0xA0..=0xA4 => {
+                    if ctx.is_static {
+                        generic!();
+                    }
+                    let n = (op - 0xA0) as usize;
+                    let len = operands!(2 + n);
+                    let (offset, size) = (at!(len - 1), at!(len - 2));
+                    let size = copy_size!(size);
+                    let offset = if size == 0 {
+                        0
+                    } else {
+                        memory_range!(offset, size)
+                    };
+                    charge!(375 + 375 * n as i64 + 8 * size as i64);
+                    if size > 0 {
+                        expand!(offset, size);
+                    }
+                    let data = memory[offset..offset + size].to_vec();
+                    let topics = (0..n).map(|i| int(at!(len - 3 - i))).collect();
+                    state.log(&ctx.this, data.into(), topics);
+                    sp = len - 2 - n;
+                    pc += 1;
+                }
+                _ => {
+                    generic!();
                 }
             }
         };
+        // SAFETY: the words below `sp` are initialized, and `sp` is within the capacity.
+        unsafe { stack.set_len(sp) };
         self.pc = pc;
         self.gas.spent = self.gas.limit - remaining;
         result
@@ -1273,6 +1576,66 @@ impl Evm {
                 Ok(StepResult::Call(call, mode))
             }
         }
+    }
+}
+
+/// Signed division, rounding toward zero; zero for a zero divisor.
+#[inline(always)]
+fn sdiv(a: U256, b: U256) -> U256 {
+    if b.is_zero() {
+        return U256::ZERO;
+    }
+    let (sign_a, sign_b) = (a.bit(255), b.bit(255));
+    let abs_a = if sign_a { a.wrapping_neg() } else { a };
+    let abs_b = if sign_b { b.wrapping_neg() } else { b };
+    let result = abs_a / abs_b;
+    if sign_a != sign_b {
+        result.wrapping_neg()
+    } else {
+        result
+    }
+}
+
+/// Signed remainder, with the sign of the dividend; zero for a zero divisor.
+#[inline(always)]
+fn smod(a: U256, b: U256) -> U256 {
+    if b.is_zero() {
+        return U256::ZERO;
+    }
+    let sign_a = a.bit(255);
+    let abs_a = if sign_a { a.wrapping_neg() } else { a };
+    let abs_b = if b.bit(255) { b.wrapping_neg() } else { b };
+    let result = abs_a % abs_b;
+    if sign_a && !result.is_zero() {
+        result.wrapping_neg()
+    } else {
+        result
+    }
+}
+
+/// Copies `size` bytes of `source` at `offset` to `memory` at `dest` (which covers them), with
+/// zeros past the end of `source`.
+#[inline(always)]
+fn copy_padded(memory: &mut [u8], dest: usize, source: &[u8], offset: U256, size: usize) {
+    let lo = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(source.len());
+    let hi = lo.saturating_add(size).min(source.len());
+    let copied = hi - lo;
+    memory[dest..dest + copied].copy_from_slice(&source[lo..hi]);
+    memory[dest + copied..dest + size].fill(0);
+}
+
+/// EXTCODEHASH of an account: zero for an empty account, the empty code's hash for an account
+/// with a balance or a nonce but no code (EIP-1052, EIP-161).
+#[inline]
+pub(crate) fn code_hash(account: &crate::state::Account) -> Int {
+    if account.code.0.is_empty() && account.nonce.is_zero() && account.value.is_zero() {
+        Int::ZERO
+    } else if account.code.1.is_zero() && account.code.0.is_empty() {
+        Int::new(alloy_primitives::KECCAK256_EMPTY.0)
+    } else {
+        account.code.1
     }
 }
 

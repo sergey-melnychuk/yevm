@@ -58,7 +58,7 @@ pub fn sload<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S) ->
 }
 
 // https://www.evm.codes/?fork=osaka#55
-fn sstore_gas(val: Int, cur: Int, org: Int) -> (i64, i64) {
+pub(crate) fn sstore_gas(val: Int, cur: Int, org: Int) -> (i64, i64) {
     // static_gas = 0
     // if value == current_value
     //     base_dynamic_gas = 100

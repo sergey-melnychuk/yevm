@@ -14,7 +14,8 @@
 //! ```
 //!
 //! `EEST_FILTER` keeps files whose path contains it, `EEST_SHOW` sets how many failures print
-//! (default 20); every failure goes to `tmp/eest/state-<fork>.txt`.
+//! (default 20); every failure goes to `tmp/eest/state-<fork>.txt`. `EEST_JOURNAL_ONLY` runs
+//! without recording a trace, so that execution takes the interpreter's fast path.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -394,6 +395,8 @@ pub async fn run(case: &Case, spec: Spec, post: &Post) -> eyre::Result<()> {
 
     let chain = PreChain::new(&case.pre);
     let mut state = Cache::new();
+    // Without a recorded trace, execution takes the interpreter's fast path.
+    state.set_journal_only(std::env::var("EEST_JOURNAL_ONLY").is_ok_and(|v| !v.is_empty()));
     let mut exe = Executor::new(call).with_max_steps(None);
     let result = match exe.run(&tx, &head, &mut state, &chain).await {
         Ok(result) => result,

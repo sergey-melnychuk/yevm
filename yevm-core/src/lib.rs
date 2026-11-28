@@ -1,5 +1,5 @@
-// No unsafe code: yevm is also meant to be read, to learn the EVM from.
-#![forbid(unsafe_code)]
+// The maxperf branch allows `unsafe` in the interpreter hot paths; every use states why it is sound.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use thiserror::Error;
 
