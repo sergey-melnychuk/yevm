@@ -53,6 +53,7 @@ pub fn decode_raw(raw: &str) -> Result<DecodedTx> {
                     address: Acc::from(auth.address.as_slice()),
                     nonce: Int::from(auth.nonce),
                     y_parity: Int::from(auth.y_parity()),
+                    authority: None,
                     r: Int::from(&sig.r().to_be_bytes::<32>()[..]),
                     s: Int::from(&sig.s().to_be_bytes::<32>()[..]),
                 })

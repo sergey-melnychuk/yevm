@@ -4,7 +4,10 @@ use alloy_consensus::{Transaction, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, LogData, U256};
 use evm2::SpecId;
 use evm2::{
-    bytecode::Bytecode, env::BlockEnv, ethereum::TxEnvelope, evm::AccountInfo,
+    bytecode::Bytecode,
+    env::BlockEnv,
+    ethereum::{LazyAuthorization, TxEnvelope},
+    evm::AccountInfo,
     interpreter::InstrStop,
 };
 use yevm_core::{
@@ -152,21 +155,36 @@ pub(crate) fn call_and_tx(
                     .collect()
             })
             .unwrap_or_default(),
-        authorization_list: tx
-            .authorization_list()
-            .map(|list| {
-                list.iter()
-                    .map(|auth| AuthorizationListItem {
-                        address: acc(auth.address),
-                        chain_id: int(auth.chain_id),
-                        nonce: Int::from(auth.nonce),
-                        r: int(auth.r()),
-                        s: int(auth.s()),
-                        y_parity: Int::from(auth.y_parity()),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        // The authorities reth already recovered (evm2 reuses them too), not recovered again.
+        authorization_list: match tx.inner() {
+            TxEnvelope::Eip7702(tx) => tx
+                .authorizations()
+                .map(|auth| {
+                    let signed = match auth {
+                        LazyAuthorization::Signed(signed)
+                        | LazyAuthorization::Recovered {
+                            authorization: signed,
+                            ..
+                        } => signed,
+                    };
+                    AuthorizationListItem {
+                        address: acc(signed.address),
+                        chain_id: int(signed.chain_id),
+                        nonce: Int::from(signed.nonce),
+                        r: int(signed.r()),
+                        s: int(signed.s()),
+                        y_parity: Int::from(signed.y_parity()),
+                        authority: match auth {
+                            LazyAuthorization::Recovered { authority, .. } => {
+                                Some(authority.map(acc))
+                            }
+                            LazyAuthorization::Signed(_) => None,
+                        },
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
         blob_versioned_hashes: tx
             .blob_versioned_hashes()
             .map(|hashes| hashes.iter().copied().map(int_b256).collect())

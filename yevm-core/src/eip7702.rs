@@ -54,19 +54,23 @@ pub async fn apply_authorization_list(
     // Whether each authority seen so far was delegated before the transaction.
     let mut before: Vec<(Acc, bool)> = Vec::new();
     for item in &tx.authorization_list {
-        let signed = SignedAuthorization::new_unchecked(
-            Authorization {
-                chain_id: int_to_u256(&item.chain_id),
-                address: Address::from_slice(item.address.as_ref()),
-                nonce: item.nonce.as_u64(),
-            },
-            item.y_parity.as_u8(),
-            int_to_u256(&item.r),
-            int_to_u256(&item.s),
-        );
-        let authority = match signed.recover_authority() {
-            Ok(a) => acc_from_address(a),
-            Err(_) => continue,
+        let recovered = item.authority.unwrap_or_else(|| {
+            SignedAuthorization::new_unchecked(
+                Authorization {
+                    chain_id: int_to_u256(&item.chain_id),
+                    address: Address::from_slice(item.address.as_ref()),
+                    nonce: item.nonce.as_u64(),
+                },
+                item.y_parity.as_u8(),
+                int_to_u256(&item.r),
+                int_to_u256(&item.s),
+            )
+            .recover_authority()
+            .ok()
+            .map(acc_from_address)
+        });
+        let Some(authority) = recovered else {
+            continue;
         };
 
         let cid = int_to_u256(&item.chain_id);

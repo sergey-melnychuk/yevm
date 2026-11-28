@@ -303,6 +303,7 @@ fn call_and_tx(t: &Transaction, i: &Indexes) -> (Call, Tx) {
             r: a.r,
             s: a.s,
             y_parity: a.y_parity,
+            authority: None,
         })
         .collect();
     let tx = Tx {

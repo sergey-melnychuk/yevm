@@ -204,6 +204,10 @@ pub struct AuthorizationListItem {
     pub r: Int,
     pub s: Int,
     pub y_parity: Int,
+    /// The authority, when the host already recovered it from the signature: `Some(None)` for
+    /// an invalid signature. Without it, yevm recovers the authority itself.
+    #[serde(skip)]
+    pub authority: Option<Option<Acc>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -365,6 +365,7 @@ impl RethDb {
                             r: Self::int(sig.r()),
                             s: Self::int(sig.s()),
                             y_parity: Int::from(sig.v() as u64),
+                            authority: None,
                         }
                     })
                     .collect()
