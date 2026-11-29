@@ -30,7 +30,7 @@ pub fn log<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S) -> E
     let gas = base + 8 * size as i64;
     evm.gas_charge(gas)?;
 
-    let data = evm.mem_get(offset, size)?.to_vec();
+    let data = evm.mem_get(offset, size)?;
 
     let topics = evm
         .stack

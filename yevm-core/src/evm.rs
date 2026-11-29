@@ -660,12 +660,13 @@ impl Evm {
     }
 
     pub fn mem_get(&mut self, offset: usize, size: usize) -> EvmResult<Vec<u8>> {
+        // An empty range may start anywhere, past the memory too.
+        if size == 0 {
+            return Ok(Vec::new());
+        }
         self.mem_expand(offset, size)?;
-        let lo = offset.min(self.memory.len());
-        let hi = (offset + size).min(self.memory.len());
-        let mut ret = vec![0u8; size];
-        ret[..hi - lo].copy_from_slice(&self.memory[lo..hi]);
-        Ok(ret)
+        // The expansion covers `offset..offset + size`.
+        Ok(self.memory[offset..offset + size].to_vec())
     }
 
     pub fn data(&self, pc: usize) -> Vec<u8> {

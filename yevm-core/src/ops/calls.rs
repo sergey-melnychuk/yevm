@@ -347,7 +347,7 @@ pub fn r#return(evm: &mut Evm, _: &Context, _: &Call, _: &mut dyn State) -> EvmR
     evm::mem_check_int(offset, size)?;
     let (offset, size) = (offset.as_usize(), size.as_usize());
     let mem = evm.mem_get(offset, size)?;
-    Err(EvmYield::Return(mem.to_vec()))
+    Err(EvmYield::Return(mem))
 }
 
 pub fn delegatecall<S: State>(
@@ -562,7 +562,7 @@ pub fn revert(evm: &mut Evm, _: &Context, _: &Call, _: &mut dyn State) -> EvmRes
     evm::mem_check_int(offset, size)?;
     let (offset, size) = (offset.as_usize(), size.as_usize());
     let mem = evm.mem_get(offset, size)?;
-    Err(EvmYield::Revert(mem.to_vec()))
+    Err(EvmYield::Revert(mem))
 }
 
 pub fn selfdestruct<S: State>(
