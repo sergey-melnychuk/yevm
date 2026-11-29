@@ -11,7 +11,7 @@
 //! and gas per second for each engine, and whether the receipts agree. A range also runs evm2
 //! without reth's shared precompile result cache ("evm2-nc"), with which evm2's warm run would
 //! otherwise reuse the precompile outputs of its first run. `EXEC_BLOCK_PASSES=<n>` runs each
-//! engine n times per block instead of twice and keeps the last run (for profiling warm runs).
+//! engine n times per block instead of twice and keeps each engine's fastest run.
 //!
 //! Usage:
 //!   cargo run --release -p yevm-reth --bin exec-block -- <datadir> <block>[..<last>] [top]
@@ -229,8 +229,8 @@ impl EvmFactory for Uncached {
 const ENGINES: [&str; 3] = ["evm2", "evm2-nc", "yevm"];
 
 /// Executes blocks `from..=to`, each with every engine twice (or `EXEC_BLOCK_PASSES` times) on
-/// the same pre-block state, and sums the last (warm) runs. Which engine goes first rotates from block to block, so none
-/// gets the pages another loaded more often.
+/// the same pre-block state, and sums each engine's fastest run outside reads. Which engine goes
+/// first rotates from block to block, so none gets the pages another loaded more often.
 fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
     eyre::ensure!(from <= to, "empty range {from}..{to}");
     let evm2 = EthEvmConfig::new(MAINNET.clone());
@@ -264,10 +264,15 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
             }
         };
         let mut warm: [Option<Run>; 3] = Default::default();
+        let outside = |run: &Run| run.time.saturating_sub(run.reads.time);
         for _pass in 0..passes {
             for i in 0..3 {
                 let engine = (i + number as usize) % 3;
-                warm[engine] = Some(once(engine)?);
+                let run = once(engine)?;
+                // The fastest pass is the one least disturbed by other work on the machine.
+                if warm[engine].as_ref().is_none_or(|best| outside(&run) < outside(best)) {
+                    warm[engine] = Some(run);
+                }
             }
         }
         let [Some(evm2_run), Some(nc_run), Some(yevm_run)] = warm else {
