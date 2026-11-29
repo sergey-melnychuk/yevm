@@ -165,7 +165,9 @@ pub fn call<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S) -> 
     if !state.has_acc(&address) {
         return Err(EvmYield::Fetch(Fetch::Account(address)));
     }
-    if let Some(delegate) = state.auth(&address)
+    // The account's code does not change before the access is charged below.
+    let delegate = state.auth(&address);
+    if let Some(delegate) = delegate
         && !state.has_acc(&delegate)
     {
         return Err(EvmYield::Fetch(Fetch::Account(delegate)));
@@ -189,7 +191,7 @@ pub fn call<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S) -> 
     evm.warm_acc(&address);
     evm.gas_charge(access_cost)?;
 
-    if let Some(delegate) = state.auth(&address) {
+    if let Some(delegate) = delegate {
         let access_cost: i64 = if evm.is_cold_acc(&*state, &delegate) {
             evm.spec().cold_account()
         } else {
@@ -278,7 +280,9 @@ pub fn callcode<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S)
     if needs_account && !state.has_acc(&address) {
         return Err(EvmYield::Fetch(Fetch::Account(address)));
     };
-    if let Some(delegate) = state.auth(&address)
+    // The account's code does not change before the access is charged below.
+    let delegate = state.auth(&address);
+    if let Some(delegate) = delegate
         && !state.has_acc(&delegate)
     {
         return Err(EvmYield::Fetch(Fetch::Account(delegate)));
@@ -299,7 +303,7 @@ pub fn callcode<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S)
     evm.warm_acc(&address);
     evm.gas_charge(access_cost)?;
 
-    if let Some(delegate) = state.auth(&address) {
+    if let Some(delegate) = delegate {
         let access_cost: i64 = if evm.is_cold_acc(&*state, &delegate) {
             evm.spec().cold_account()
         } else {
@@ -376,7 +380,9 @@ pub fn delegatecall<S: State>(
     if needs_account && !state.has_acc(&address) {
         return Err(EvmYield::Fetch(Fetch::Account(address)));
     };
-    if let Some(delegate) = state.auth(&address)
+    // The account's code does not change before the access is charged below.
+    let delegate = state.auth(&address);
+    if let Some(delegate) = delegate
         && !state.has_acc(&delegate)
     {
         return Err(EvmYield::Fetch(Fetch::Account(delegate)));
@@ -397,7 +403,7 @@ pub fn delegatecall<S: State>(
     evm.warm_acc(&address);
     evm.gas_charge(access_cost)?;
 
-    if let Some(delegate) = state.auth(&address) {
+    if let Some(delegate) = delegate {
         let access_cost: i64 = if evm.is_cold_acc(&*state, &delegate) {
             evm.spec().cold_account()
         } else {
@@ -500,7 +506,9 @@ pub fn staticcall<S: State>(
     if needs_account && !state.has_acc(&address) {
         return Err(EvmYield::Fetch(Fetch::Account(address)));
     };
-    if let Some(delegate) = state.auth(&address)
+    // The account's code does not change before the access is charged below.
+    let delegate = state.auth(&address);
+    if let Some(delegate) = delegate
         && !state.has_acc(&delegate)
     {
         return Err(EvmYield::Fetch(Fetch::Account(delegate)));
@@ -522,7 +530,7 @@ pub fn staticcall<S: State>(
     evm.warm_acc(&address);
     evm.gas_charge(access_cost)?;
 
-    if let Some(delegate) = state.auth(&address) {
+    if let Some(delegate) = delegate {
         let access_cost: i64 = if evm.is_cold_acc(&*state, &delegate) {
             evm.spec().cold_account()
         } else {

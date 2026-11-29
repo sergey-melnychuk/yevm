@@ -217,13 +217,15 @@ pub(crate) fn call_and_tx(
 }
 
 /// Converts the logs yevm recorded into alloy logs.
-pub(crate) fn logs(logs: &[(Acc, Buf, Vec<Int>)]) -> Vec<Log> {
-    logs.iter()
+/// Takes the logs of a transaction: the data moves into `Bytes` without a copy, and the topics
+/// convert in place (`Int` and `B256` are both 32 bytes).
+pub(crate) fn logs(logs: Vec<(Acc, Buf, Vec<Int>)>) -> Vec<Log> {
+    logs.into_iter()
         .map(|(acc, data, topics)| Log {
-            address: address(acc),
+            address: address(&acc),
             data: LogData::new_unchecked(
-                topics.iter().map(b256).collect(),
-                Bytes::copy_from_slice(data.as_slice()),
+                topics.into_iter().map(|topic| b256(&topic)).collect(),
+                Bytes::from(data.0),
             ),
         })
         .collect()

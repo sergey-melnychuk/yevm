@@ -346,19 +346,15 @@ impl<'a> YevmEvm<'a> {
         }
         let outcome = outcome.map_err(YevmError::Execution)?;
 
-        let (status, output, created_address) = match &outcome {
-            CallResult::Done { status, ret, .. } => (
-                !status.is_zero(),
-                Bytes::copy_from_slice(ret.as_slice()),
-                None,
-            ),
+        let gas = *outcome.gas();
+        let (status, output, created_address) = match outcome {
+            CallResult::Done { status, ret, .. } => (!status.is_zero(), Bytes::from(ret.0), None),
             CallResult::Created { acc, code, .. } => (
                 true,
-                Bytes::copy_from_slice(code.as_slice()),
-                Some(convert::address(acc)),
+                Bytes::from(code.0),
+                Some(convert::address(&acc)),
             ),
         };
-        let gas = outcome.gas();
         let gas_used = u64::try_from(gas.finalized).unwrap_or_default();
         // Amsterdam: the gas before refunds includes state gas, which the block counts apart
         // from execution gas (EIP-7778, EIP-8037).
@@ -383,7 +379,7 @@ impl<'a> YevmEvm<'a> {
             stop: convert::stop_reason(status, executor.outcome(), output.is_empty()),
             output,
             created_address,
-            logs: convert::logs(&self.cache.logs),
+            logs: convert::logs(std::mem::take(&mut self.cache.logs)),
             ..Default::default()
         };
         Ok(result)

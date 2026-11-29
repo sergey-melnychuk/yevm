@@ -1208,7 +1208,6 @@ impl Executor {
                         let id = call.to.expect("verified precompile address").as_u64();
                         let (ok, out, gas_used) =
                             crate::pre::run(id, &call.data.0, call.gas as i64);
-                        this.evm.ret = out.clone();
                         this.evm.pending_gas_charge -= call.gas as i64;
                         this.evm.pending_gas_charge += gas_used;
 
@@ -1259,6 +1258,7 @@ impl Executor {
                             let n = ret_size.min(out.len());
                             let _ = this.evm.mem_put(ret_offset, n, &out[..n]);
                         }
+                        this.evm.ret = out;
                         this.evm.apply(state);
                         this.evm.pc += 1;
                         continue;
