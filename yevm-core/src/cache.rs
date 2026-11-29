@@ -214,19 +214,22 @@ impl Cache {
 
     /// Forgets all state and journal entries, like [`Self::purge`], but keeps the allocated
     /// capacity and the settings (sender, filter, chain id, journal mode) for reuse.
+    ///
+    /// A map that one large transaction grew is shrunk back, since clearing a map touches its
+    /// whole capacity (and so would every later, smaller transaction).
     pub fn clear(&mut self) {
         for entry in self.accounts.values_mut() {
             recycle(&mut self.spare_storage, &mut entry.storage);
         }
-        self.accounts.clear();
-        self.transient.clear();
-        self.warm_accs.clear();
-        self.warm_keys.clear();
-        self.accessed_accs.clear();
-        self.accessed_keys.clear();
-        self.created.clear();
-        self.destroyed.clear();
-        self.hash.clear();
+        reset_map(&mut self.accounts);
+        reset_map(&mut self.transient);
+        reset_set(&mut self.warm_accs);
+        reset_set(&mut self.warm_keys);
+        reset_set(&mut self.accessed_accs);
+        reset_set(&mut self.accessed_keys);
+        reset_set(&mut self.created);
+        reset_set(&mut self.destroyed);
+        reset_map(&mut self.hash);
         self.depth = 0;
         self.logs.clear();
         self.events.clear();
@@ -390,6 +393,66 @@ impl Cache {
         Some((current, cold))
     }
 
+    /// Like [`State::store_warm_if`], but loads a missing slot like
+    /// [`Self::get_warm_or_load`]. Returns `None` only if `acc` is not loaded, without calling
+    /// `accept`.
+    pub fn store_warm_if_or_load(
+        &mut self,
+        acc: &Acc,
+        key: &Int,
+        val: Int,
+        load: impl FnOnce() -> Int,
+        accept: impl FnMut(Int, Int, bool) -> bool,
+    ) -> Option<bool> {
+        self.store_warm_if_with(acc, key, val, Some(load), accept)
+    }
+
+    fn store_warm_if_with(
+        &mut self,
+        acc: &Acc,
+        key: &Int,
+        val: Int,
+        load: Option<impl FnOnce() -> Int>,
+        mut accept: impl FnMut(Int, Int, bool) -> bool,
+    ) -> Option<bool> {
+        let slot = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
+        let (current, original, cold) = (slot.current, slot.original, !slot.warm);
+        if !accept(current, original, cold) {
+            self.trace(|| {
+                Event::Get(Target::Store {
+                    acc: *acc,
+                    key: *key,
+                    val: current,
+                })
+            });
+            return Some(false);
+        }
+        slot.warm = true;
+        slot.current = val;
+        // The events and undo records of `get_with_warmth` followed by `put_warm`.
+        self.trace(|| {
+            Event::Get(Target::Store {
+                acc: *acc,
+                key: *key,
+                val: current,
+            })
+        });
+        if cold {
+            self.journal(Revert::WarmKey(*acc, *key), || Event::WarmKey(*acc, *key));
+        }
+        self.journal(Revert::Store(*acc, *key, current), || {
+            Event::Put(
+                Target::Store {
+                    acc: *acc,
+                    key: *key,
+                    val: current,
+                },
+                val,
+            )
+        });
+        Some(true)
+    }
+
     fn get_with_warmth_with(
         &mut self,
         acc: &Acc,
@@ -516,9 +579,32 @@ fn entry<'a>(
     })
 }
 
-/// Empties `storage` and keeps it in `spare` for reuse, unless the pool is full.
+/// Capacity above which [`Cache::clear`] shrinks a map instead of clearing it in place, and
+/// [`recycle`] drops a storage map instead of keeping it.
+const KEEP_CAPACITY: usize = 1 << 10;
+
+/// Empties `map`, shrinking it if it outgrew [`KEEP_CAPACITY`].
+fn reset_map<K, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > KEEP_CAPACITY {
+        *map = HashMap::new();
+    } else if !map.is_empty() {
+        map.clear();
+    }
+}
+
+/// Empties `set`, shrinking it if it outgrew [`KEEP_CAPACITY`].
+fn reset_set<T>(set: &mut HashSet<T>) {
+    if set.capacity() > KEEP_CAPACITY {
+        *set = HashSet::default();
+    } else if !set.is_empty() {
+        set.clear();
+    }
+}
+
+/// Empties `storage` and keeps it in `spare` for reuse, unless the pool is full or the map is
+/// large (clearing it again for every reuse would cost more than growing a small one).
 fn recycle(spare: &mut Vec<HashMap<Int, Slot>>, storage: &mut HashMap<Int, Slot>) {
-    if spare.len() < SPARE_STORAGE {
+    if spare.len() < SPARE_STORAGE && storage.capacity() <= KEEP_CAPACITY / 4 {
         storage.clear();
         spare.push(std::mem::take(storage));
     }
@@ -1032,6 +1118,16 @@ impl State for Cache {
         self.get_with_warmth_with(acc, key, None::<fn() -> Int>)
     }
 
+    fn store_warm_if(
+        &mut self,
+        acc: &Acc,
+        key: &Int,
+        val: Int,
+        accept: impl FnMut(Int, Int, bool) -> bool,
+    ) -> Option<bool> {
+        self.store_warm_if_with(acc, key, val, None::<fn() -> Int>, accept)
+    }
+
     fn code_size(&mut self, acc: &Acc) -> Option<usize> {
         if self.records_trace() {
             return self.code(acc).map(|(code, _)| code.len());
@@ -1164,6 +1260,58 @@ mod tests {
 
         assert!(cache.is_cold_key(&target, &accessed));
         assert!(!cache.is_cold_key(&target, &listed));
+    }
+
+    #[test]
+    fn store_warm_if_matches_get_then_put_and_reverts() {
+        let target = acc("0x00000000000000000000000000000000000000f2");
+        let key = Int::from(1u32);
+        for journal_only in [false, true] {
+            let mut cache = Cache::new();
+            cache.set_journal_only(journal_only);
+            cache.init(&target, &key, Int::from(5u32));
+
+            // A refusal changes nothing.
+            let refused = cache.store_warm_if(&target, &key, Int::from(9u32), |cur, org, cold| {
+                assert_eq!((cur, org, cold), (Int::from(5u32), Int::from(5u32), true));
+                false
+            });
+            assert_eq!(refused, Some(false));
+            assert!(cache.is_cold_key(&target, &key));
+            assert_eq!(
+                cache.get(&target, &key),
+                Some((Int::from(5u32), Int::from(5u32)))
+            );
+
+            let checkpoint = cache.checkpoint();
+            assert_eq!(
+                cache.store_warm_if(&target, &key, Int::from(9u32), |_, _, _| true),
+                Some(true)
+            );
+            assert!(!cache.is_cold_key(&target, &key));
+            assert_eq!(
+                cache.get(&target, &key),
+                Some((Int::from(9u32), Int::from(5u32)))
+            );
+            assert_eq!(
+                cache.get_with_warmth(&target, &key),
+                Some((Int::from(9u32), Int::from(5u32), false))
+            );
+
+            cache.revert_to(checkpoint);
+            assert!(cache.is_cold_key(&target, &key));
+            assert_eq!(
+                cache.get(&target, &key),
+                Some((Int::from(5u32), Int::from(5u32)))
+            );
+
+            // A slot that is not loaded is left to the caller.
+            let other = Int::from(2u32);
+            assert_eq!(
+                cache.store_warm_if(&target, &other, Int::ONE, |_, _, _| true),
+                None
+            );
+        }
     }
 
     #[test]

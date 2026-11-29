@@ -226,6 +226,28 @@ pub trait State {
         self.put(acc, key, val)
     }
 
+    /// Passes a loaded slot's current and original values and whether it is cold to `accept`,
+    /// and if it accepts, writes `val` and warms the slot: [`Self::get_with_warmth`], then
+    /// [`Self::put_warm`], in one lookup where the state can. Returns `None` if the slot is not
+    /// loaded, and whether `accept` accepted otherwise (a refusal changes nothing).
+    fn store_warm_if(
+        &mut self,
+        acc: &Acc,
+        key: &Int,
+        val: Int,
+        mut accept: impl FnMut(Int, Int, bool) -> bool,
+    ) -> Option<bool>
+    where
+        Self: Sized,
+    {
+        let (current, original, cold) = self.get_with_warmth(acc, key)?;
+        if !accept(current, original, cold) {
+            return Some(false);
+        }
+        self.put_warm(acc, key, val);
+        Some(true)
+    }
+
     /// Whether `acc` is loaded. Unlike [`Self::acc`], copies nothing.
     fn has_acc(&mut self, acc: &Acc) -> bool {
         self.acc(acc).is_some()

@@ -180,6 +180,27 @@ impl State for DbState<'_, '_> {
         self.cache.put_warm(acc, key, val)
     }
 
+    fn store_warm_if(
+        &mut self,
+        acc: &Acc,
+        key: &Int,
+        val: Int,
+        mut accept: impl FnMut(Int, Int, bool) -> bool,
+    ) -> Option<bool> {
+        // Like `read_slot`: `accept` is called only once the account is loaded.
+        for _ in 0..2 {
+            let Self {
+                cache, db, error, ..
+            } = self;
+            let load = || load_storage(*db.get_mut(), error, acc, key);
+            if let Some(stored) = cache.store_warm_if_or_load(acc, key, val, load, &mut accept) {
+                return Some(stored);
+            }
+            self.ensure_account(acc);
+        }
+        None
+    }
+
     fn put(&mut self, acc: &Acc, key: &Int, val: Int) -> Option<Int> {
         self.cache.put(acc, key, val)
     }

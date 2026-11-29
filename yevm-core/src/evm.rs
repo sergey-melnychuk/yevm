@@ -353,7 +353,8 @@ pub struct Evm {
     pub(crate) pending_acc_warmup: [Acc; 2],
     pub(crate) pending_acc_count: usize,
 
-    pub(crate) step: Option<Step>,
+    /// The step being traced; boxed since it exists only when tracing and frames are moved.
+    pub(crate) step: Option<Box<Step>>,
 }
 
 impl Evm {
@@ -1356,19 +1357,19 @@ impl Evm {
                     }
                     let len = operands!(2);
                     let (key, val) = (int(at!(len - 1)), int(at!(len - 2)));
-                    let Some((cur, org, cold)) = state.get_with_warmth(&ctx.this, &key) else {
-                        generic!();
-                    };
-                    let (mut gas, gas_refund) = crate::ops::store::sstore_gas(val, cur, org);
-                    if cold {
-                        gas += 2100;
-                    }
-                    if remaining < gas {
+                    // Writes only if the gas is there; otherwise the generic path halts.
+                    let (mut gas, mut gas_refund) = (0, 0);
+                    let stored = state.store_warm_if(&ctx.this, &key, val, |cur, org, cold| {
+                        let (cost, refunded) = crate::ops::store::sstore_gas(val, cur, org);
+                        gas = cost + if cold { 2100 } else { 0 };
+                        gas_refund = refunded;
+                        remaining >= gas
+                    });
+                    if stored != Some(true) {
                         generic!();
                     }
                     remaining -= gas;
                     *refund += gas_refund;
-                    state.put_warm(&ctx.this, &key, val);
                     sp = len - 2;
                     pc += 1;
                 }
@@ -1498,7 +1499,7 @@ impl Evm {
                 Some(data.into())
             };
             let gas = self.gas.remaining().max(0) as u64;
-            self.step = Some(Step {
+            self.step = Some(Box::new(Step {
                 pc,
                 op,
                 name,
@@ -1507,7 +1508,7 @@ impl Evm {
                 stack: self.stack.len(),
                 memory: self.memory.len(),
                 debug: vec![],
-            });
+            }));
         }
 
         // let balance = state.balance(&ctx.this).unwrap_or_default();
@@ -1531,7 +1532,7 @@ impl Evm {
                     if self.gas.refund != 0 {
                         step.debug.push(format!("gas_refund={}", self.gas.refund));
                     }
-                    state.emit(Event::Step(step));
+                    state.emit(Event::Step(*step));
                 }
                 Ok(StepResult::Ok)
             }
@@ -1546,7 +1547,7 @@ impl Evm {
                     step.stack = self.stack.len();
                     step.memory = self.memory.len();
                     step.debug.push(format!("HALT:{:?}", reason));
-                    state.emit(Event::Step(step));
+                    state.emit(Event::Step(*step));
                 }
                 Ok(StepResult::Halt(reason))
             }
@@ -1557,7 +1558,7 @@ impl Evm {
                     step.stack = self.stack.len();
                     step.memory = self.memory.len();
                     step.debug.push(format!("RETURN:size={}", ret.len()));
-                    state.emit(Event::Step(step));
+                    state.emit(Event::Step(*step));
                 }
                 Ok(StepResult::Return(ret))
             }
@@ -1568,7 +1569,7 @@ impl Evm {
                     step.stack = self.stack.len();
                     step.memory = self.memory.len();
                     step.debug.push(format!("REVERT:size={}", ret.len()));
-                    state.emit(Event::Step(step));
+                    state.emit(Event::Step(*step));
                 }
                 Ok(StepResult::Revert(ret))
             }
@@ -1587,7 +1588,7 @@ impl Evm {
                         step.debug.push(format!("CALL:eth={}", call.eth));
                     }
                     step.debug.push(format!("CALL:mode={mode:?}"));
-                    state.emit(Event::Step(step));
+                    state.emit(Event::Step(*step));
                 }
                 Ok(StepResult::Call(call, mode))
             }
