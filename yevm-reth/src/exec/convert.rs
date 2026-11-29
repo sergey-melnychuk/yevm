@@ -91,6 +91,26 @@ pub(crate) fn account_info(
     Some(info)
 }
 
+/// Whether [`account_info`] of `account` would equal `original` (as evm2 compares account info:
+/// balance, nonce and code hash), decided without building it. `false` may also mean that it
+/// cannot tell cheaply (code whose hash yevm does not know).
+pub(crate) fn info_unchanged(original: Option<&AccountInfo>, account: &Account) -> bool {
+    let (code, code_hash) = &account.code;
+    let empty = account.value.is_zero() && account.nonce.is_zero() && code.is_empty();
+    let Some(original) = original else {
+        return empty;
+    };
+    if empty || account.nonce.as_u64() != original.nonce {
+        return false;
+    }
+    let hash_unchanged = if code.is_empty() {
+        original.code_hash == KECCAK256_EMPTY
+    } else {
+        original.code_hash == b256(code_hash)
+    };
+    hash_unchanged && u256(&account.value) == original.balance
+}
+
 /// Builds the yevm block header for a block environment under `spec`.
 pub(crate) fn head(block: &BlockEnv, base_fee: U256, blob_base_fee: U256, spec: SpecId) -> Head {
     let spec = super::evm::yevm_spec(spec).unwrap_or_default();
@@ -247,5 +267,59 @@ const fn halt_reason(reason: HaltReason) -> InstrStop {
         HaltReason::CodeSizeLimit => InstrStop::CreateContractSizeLimit,
         HaltReason::InvalidCodePrefix => InstrStop::CreateContractStartingWithEF,
         HaltReason::PrecompileFailure => InstrStop::PrecompileError,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `info_unchanged` never claims an account unchanged when `account_info` differs.
+    #[test]
+    fn info_unchanged_agrees_with_account_info() {
+        let code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00, 0x00]));
+        let code_hash = code.hash_slow();
+        let infos = [
+            None,
+            Some(AccountInfo::new(U256::from(5), 1, KECCAK256_EMPTY, None)),
+            Some(AccountInfo::new(U256::ZERO, 0, KECCAK256_EMPTY, None)),
+            Some(AccountInfo::new(
+                U256::from(5),
+                1,
+                code_hash,
+                Some(code.clone()),
+            )),
+        ];
+        let accounts = [
+            Account::default(),
+            account(infos[1].as_ref(), None),
+            account(infos[3].as_ref(), Some(&code)),
+            Account {
+                value: Int::from(6u32),
+                ..account(infos[1].as_ref(), None)
+            },
+            Account {
+                nonce: Int::from(2u32),
+                ..account(infos[3].as_ref(), Some(&code))
+            },
+            // Same code with an unknown (zero) hash: cannot tell cheaply.
+            Account {
+                code: (Code::from(code.original_bytes()), Int::ZERO),
+                ..account(infos[3].as_ref(), Some(&code))
+            },
+        ];
+        for original in &infos {
+            for account in &accounts {
+                let same = account_info(account, original.as_ref()).as_ref() == original.as_ref();
+                if info_unchanged(original.as_ref(), account) {
+                    assert!(same, "{original:?} {account:?}");
+                }
+            }
+        }
+        assert!(info_unchanged(infos[1].as_ref(), &accounts[1]));
+        assert!(info_unchanged(infos[3].as_ref(), &accounts[2]));
+        assert!(info_unchanged(None, &accounts[0]));
+        // An existing empty account is removed (EIP-161), so it is changed.
+        assert!(!info_unchanged(infos[2].as_ref(), &accounts[0]));
     }
 }

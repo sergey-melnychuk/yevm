@@ -492,8 +492,19 @@ impl<'a> YevmEvm<'a> {
         let created = self.cache.created();
         for (acc, account, slots) in self.cache.entries() {
             let address = convert::address(acc);
-            let (original, current) =
-                account_change(&mut self.originals, &mut self.db, &address, account)?;
+            let original = match self.originals.remove(&address) {
+                Some(original) => original,
+                None => self.db.get_account(&address)?,
+            };
+            // Most accounts a transaction loads it only reads: skip those without building their
+            // info (`changes.is_changed()` below would be false for them).
+            if !created.contains(acc)
+                && convert::info_unchanged(original.as_ref(), account)
+                && (original.is_none() || slots.values().all(|slot| slot.original == slot.current))
+            {
+                continue;
+            }
+            let current = convert::account_info(account, original.as_ref());
             // Unchanged slots are only reads, which neither the overlay nor the block state keep.
             self.storage.slots.clear();
             if current.is_some() {
