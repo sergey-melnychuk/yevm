@@ -1,3 +1,4 @@
+use alloy_primitives::{U256, uint};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 
@@ -44,6 +45,10 @@ pub fn modexp(input: &[u8], gas_limit: i64) -> (bool, Vec<u8>, i64) {
     let e_bytes = safe_slice(data, b_size, e_size);
     let m_bytes = safe_slice(data, b_size + e_size, m_size);
 
+    if let Some(inverse) = fermat_inverse(&b_bytes, &e_bytes, &m_bytes) {
+        return (true, inverse.to_vec(), gas);
+    }
+
     let base = BigUint::from_bytes_be(&b_bytes);
     let exp = BigUint::from_bytes_be(&e_bytes);
     let modulus = BigUint::from_bytes_be(&m_bytes);
@@ -63,6 +68,38 @@ pub fn modexp(input: &[u8], gas_limit: i64) -> (bool, Vec<u8>, i64) {
     }
 
     (true, out, gas)
+}
+
+/// Well-known prime moduli for [`fermat_inverse`]. Every one has a nonzero top byte, so it
+/// takes exactly 32 bytes.
+const PRIMES: [U256; 6] = uint!([
+    // BN254 scalar field.
+    0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001_U256,
+    // BN254 base field.
+    0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47_U256,
+    // secp256k1 base field and group order.
+    0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f_U256,
+    0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141_U256,
+    // secp256r1 base field and group order.
+    0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff_U256,
+    0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551_U256,
+]);
+
+/// `base^(p - 2) mod p` for a prime `p` of [`PRIMES`], computed as the inverse of `base` mod
+/// `p`: by Fermat's little theorem they are equal, and contracts invert field elements this way.
+/// The extended Euclidean algorithm is far cheaper than the exponentiation. When `base` is a
+/// multiple of `p` it has no inverse, and the power is 0 (`p - 2 > 0`). `None` for any other
+/// input.
+fn fermat_inverse(base: &[u8], exp: &[u8], modulus: &[u8]) -> Option<[u8; 32]> {
+    if base.len() > 32 || exp.len() > 32 || modulus.len() != 32 {
+        return None;
+    }
+    let p = U256::from_be_slice(modulus);
+    if !PRIMES.contains(&p) || U256::from_be_slice(exp) != p - U256::from(2) {
+        return None;
+    }
+    let inverse = U256::from_be_slice(base).inv_mod(p).unwrap_or_default();
+    Some(inverse.to_be_bytes())
 }
 
 fn safe_slice(data: &[u8], offset: usize, size: usize) -> Vec<u8> {
@@ -173,5 +210,42 @@ mod tests {
         let (ok, out, _) = modexp(&input(1024, 1, 1024), 10_000_000);
         assert!(ok);
         assert_eq!(out.len(), 1024);
+    }
+
+    #[test]
+    fn fermat_inverse_matches_modpow() {
+        let bases = [
+            U256::ZERO,
+            U256::from(1),
+            U256::from(2),
+            U256::from(0xdead_beef_u64),
+            U256::MAX,
+        ];
+        for p in PRIMES {
+            let exp = (p - U256::from(2)).to_be_bytes::<32>();
+            let modulus = p.to_be_bytes::<32>();
+            let mut cases: Vec<Vec<u8>> = bases.iter().map(|b| b.to_be_bytes_vec()).collect();
+            // Multiples of p, a value above p, and a base shorter than 32 bytes.
+            cases.push(p.to_be_bytes_vec());
+            cases.push(p.saturating_mul(U256::from(2)).to_be_bytes_vec());
+            cases.push((p + U256::from(5)).to_be_bytes_vec());
+            cases.push(vec![7]);
+            for base in cases {
+                let expected = BigUint::from_bytes_be(&base)
+                    .modpow(&BigUint::from_bytes_be(&exp), &BigUint::from_bytes_be(&modulus));
+                let mut expected_bytes = [0u8; 32];
+                let be = expected.to_bytes_be();
+                expected_bytes[32 - be.len()..].copy_from_slice(&be);
+                assert_eq!(fermat_inverse(&base, &exp, &modulus), Some(expected_bytes));
+            }
+        }
+        // Not of the form: another exponent, or a modulus with a leading zero byte.
+        let p = PRIMES[0];
+        let exp = (p - U256::from(3)).to_be_bytes::<32>();
+        assert_eq!(fermat_inverse(&[3], &exp, &p.to_be_bytes::<32>()), None);
+        let mut padded = vec![0u8];
+        padded.extend_from_slice(&p.to_be_bytes::<32>());
+        let exp = (p - U256::from(2)).to_be_bytes::<32>();
+        assert_eq!(fermat_inverse(&[3], &exp, &padded), None);
     }
 }
