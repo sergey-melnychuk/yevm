@@ -86,6 +86,9 @@ pub(crate) fn account_info(
         AccountInfo::new(balance, nonce, original.code_hash, original.code.clone())
     } else {
         let code = Bytecode::from_stored(Bytes::from(code.clone()));
+        // yevm keeps the keccak of code it deploys with it (zero when unknown, which is
+        // ignored), so the bytecode need not hash it again.
+        code.seed_hash(b256(code_hash));
         AccountInfo::new(balance, nonce, code.hash_slow(), Some(code))
     };
     Some(info)
