@@ -50,6 +50,9 @@ Run-to-run noise is several percent. In the last two runs, evm2 alone took betwe
 2086 ms of execution on the same blocks. Compare ratios from the same run, not milliseconds
 across runs.
 
+- **With the node stopped:** kernel time is under 0.4% for either engine, so page faults and
+  memory mapping are not part of the gap. The profile ratio of one build still moves between
+  1.062 and 1.082 on an idle machine (turbo and thermals on a mobile CPU).
 - **Load on the bench machine:** with the node it hosts busy, the profile ratio of one build
   moved between 1.061 and 1.088 within an hour, and the timing median stayed at 1.09 for builds
   the profiles told apart. Changes below about 1.5% are judged by alternating runs and by the
@@ -218,6 +221,10 @@ measurement changes only.
   next to the code passed every test but was slower (profile ratio 1.084 and 1.075 against
   1.061 and 1.066): few frames run an account's code twice in a transaction, and every entry
   grew by 48 bytes.
+- **Both together.** With the journal kept across transactions, the table kept with an account
+  would be reused by every later transaction calling it. All tests passed, but the profile ratio
+  was 1.078 and 1.067 against 1.054 and 1.074: allocation grew with the per-transaction slot
+  lists, and frame time did not fall.
 - **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
   delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
   noise. They were kept since they do strictly less work.
@@ -260,6 +267,28 @@ which says nothing about steady-state speed.
 
 No area has a hotspot left: the gap is spread over dozens of places worth 0.1–0.5% each, below
 what the benchmark resolves.
+
+### By the instruction that took the sample
+
+A profile with precise sampling (`cycles:pp`), grouped by the function executing rather than
+by the frames above it, at f841373:
+
+| Leaf | evm2 | yevm | yevm − evm2 |
+|------|-----:|-----:|-----:|
+| Interpreter and call frames | 13527 | 13989 | +462 |
+| State and maps | 1891 | 2501 | +610 |
+| Tx / block | 227 | 545 | +318 |
+| Allocation and memcpy | 908 | 997 | +89 |
+| Precompiles | 3235 | 3118 | −117 |
+
+- Map probes and inserts cost the same in both engines; yevm's extra state time is reloading
+  accounts and slots per transaction and the lookups per frame that evm2 avoids by carrying
+  them with its bytecode.
+- Per frame, yevm looks up the jump table by code hash (a cache miss, about 180 samples),
+  clones the code's `Bytes` and the header's `Arc` (about 140), and matches the result of
+  `Evm::run` (about 110).
+- Allocation and memcpy are near parity, so sharing memory across frames would gain at most
+  about 0.4%.
 
 ### On `amsterdam`
 
