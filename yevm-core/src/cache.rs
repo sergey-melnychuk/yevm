@@ -114,6 +114,8 @@ pub struct Cache {
     journal_only: bool,
     /// Jump tables by code hash. Code is content-addressed, so [`Cache::clear`] keeps them.
     jump_tables: HashMap<Int, Arc<JumpTable>>,
+    /// The jump tables last looked up, in front of `jump_tables`.
+    recent_tables: RecentTables,
     /// Code replaced by other code, by code hash, for reverts recorded only in a trace. Kept by
     /// [`Cache::clear`] like `jump_tables`.
     codes: HashMap<Int, Code>,
@@ -122,6 +124,30 @@ pub struct Cache {
     /// The journal when no trace is recorded (see [`Self::set_journal_only`]): undo records
     /// only, while `events` stays empty.
     undo: Vec<Revert>,
+}
+
+/// Jump tables in a direct-mapped array indexed by the low byte of the code hash: a call to code
+/// run recently finds its table with one comparison, without hashing the hash and probing
+/// [`Cache::jump_tables`]. Entries are keyed by the full hash, like the map, so a hit is always
+/// the right table; colliding hashes only miss.
+struct RecentTables(Box<[Option<RecentTable>]>);
+
+/// A code hash with its jump table.
+type RecentTable = (Int, Arc<JumpTable>);
+
+impl RecentTables {
+    const SLOTS: usize = 256;
+
+    /// A code hash is a keccak hash, whose bytes are already uniformly distributed.
+    fn slot(hash: &Int) -> usize {
+        usize::from(hash.as_ref()[31]) % Self::SLOTS
+    }
+}
+
+impl Default for RecentTables {
+    fn default() -> Self {
+        Self(vec![None; Self::SLOTS].into_boxed_slice())
+    }
 }
 
 impl Cache {
@@ -136,10 +162,19 @@ impl Cache {
         hash: &Int,
         analyse: impl FnOnce() -> JumpTable,
     ) -> Arc<JumpTable> {
-        self.jump_tables
+        let slot = &mut self.recent_tables.0[RecentTables::slot(hash)];
+        if let Some((recent, table)) = slot
+            && recent == hash
+        {
+            return table.clone();
+        }
+        let table = self
+            .jump_tables
             .entry(*hash)
             .or_insert_with(|| Arc::new(analyse()))
-            .clone()
+            .clone();
+        *slot = Some((*hash, table.clone()));
+        table
     }
 
     pub fn with_sender(sender: mpsc::Sender<Trace>, filter: u32) -> Self {
