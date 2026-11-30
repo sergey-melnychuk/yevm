@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, Database},
@@ -41,7 +41,7 @@ use reth_ethereum::provider::{
 };
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt};
 use reth_evm::{
-    ConfigureEvm, Evm, EvmEnv, database::StateProviderDatabase, execute::BlockExecutor,
+    BundleState, ConfigureEvm, Evm, EvmEnv, database::StateProviderDatabase, execute::BlockExecutor,
 };
 use reth_evm_ethereum::{EthEvmConfig, EvmFactory, RethEvmFactory};
 use reth_primitives_traits::RecoveredBlock;
@@ -131,6 +131,41 @@ struct Run {
     reads: Reads,
     txs: Vec<TxRun>,
     receipts: Vec<Receipt>,
+    post: PostState,
+}
+
+/// The state a block leaves, as an engine reports it: each account whose info or storage it
+/// changed, with its balance, nonce and code hash (`None` once it no longer exists), whether it
+/// was destroyed, and the final values of its changed slots, sorted. Receipts alone would miss a
+/// wrong write that no log or gas figure shows.
+type PostState = Vec<(Address, Option<(U256, u64, B256)>, bool, Vec<(U256, U256)>)>;
+
+fn post_state(bundle: &BundleState) -> PostState {
+    let info = |info: &Option<AccountInfo>| {
+        info.as_ref()
+            .map(|info| (info.balance, info.nonce, info.code_hash))
+    };
+    let mut post: PostState = bundle
+        .state
+        .iter()
+        .filter_map(|(address, account)| {
+            let mut slots: Vec<_> = account
+                .storage
+                .iter()
+                .filter(|(_, slot)| slot.previous_or_original_value != slot.present_value)
+                .map(|(key, slot)| (*key, slot.present_value))
+                .collect();
+            let destroyed = account.status.was_destroyed();
+            let current = info(&account.info);
+            if current == info(&account.original_info) && slots.is_empty() && !destroyed {
+                return None;
+            }
+            slots.sort_unstable();
+            Some((*address, current, destroyed, slots))
+        })
+        .collect();
+    post.sort_unstable_by_key(|(address, ..)| *address);
+    post
 }
 
 fn state_before(factory: &Factory, block: u64) -> eyre::Result<StateProviderBox> {
@@ -167,6 +202,7 @@ fn run(
         reads: reads.get(),
         txs,
         receipts: output.result.receipts,
+        post: post_state(&output.state),
     })
 }
 
@@ -270,7 +306,10 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
                 let engine = (i + number as usize) % 3;
                 let run = once(engine)?;
                 // The fastest pass is the one least disturbed by other work on the machine.
-                if warm[engine].as_ref().is_none_or(|best| outside(&run) < outside(best)) {
+                if warm[engine]
+                    .as_ref()
+                    .is_none_or(|best| outside(&run) < outside(best))
+                {
                     warm[engine] = Some(run);
                 }
             }
@@ -293,7 +332,10 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
             ms(yevm_run.time),
             ms(yevm_run.reads.time),
         );
-        if nc_run.receipts != evm2_run.receipts || yevm_run.receipts != evm2_run.receipts {
+        if nc_run.receipts != evm2_run.receipts
+            || yevm_run.receipts != evm2_run.receipts
+            || yevm_run.post != evm2_run.post
+        {
             differ.push(number);
         }
         for (totals, run) in totals.iter_mut().zip([&evm2_run, &nc_run, &yevm_run]) {
@@ -334,9 +376,12 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
         );
     }
     if differ.is_empty() {
-        println!("receipts match in every block");
+        println!("receipts and post-states match in every block");
     } else {
-        println!("receipts differ in {} blocks: {differ:?}", differ.len());
+        println!(
+            "receipts or post-states differ in {} blocks: {differ:?}",
+            differ.len()
+        );
     }
     Ok(())
 }
