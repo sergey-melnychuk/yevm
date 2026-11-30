@@ -245,6 +245,13 @@ measurement changes only.
   lookup by code hash. Frames got cheaper (`prepare` and the account map about 110 samples per
   10,000 of evm2's), but `Evm::run` got slower by more, both with the bytes behind the `Arc`
   and kept inline: profile ratio 1.100 and 1.126, recorded alternately with HEAD.
+- **A smaller `Evm::run`.** `Evm::run` was 109 KB of code: the fast path twice (with and
+  without a step limit) and the generic path with every instruction inlined. Moving the counted
+  fast path and `step` out of line brought it to 26 KB. All 20 profiled blocks matched, but
+  alternating with HEAD the profile ratio was 1.054, 1.042 and 1.071 against 1.051, 1.047 and
+  1.041: `Evm::run` lost what `step` and the out-of-line CALL and RETURN functions gained. Code
+  size was not costing the loop anything, and the interpreter core measured at parity with
+  evm2's (−39 and −74 samples) in the same profiles.
 - **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
   delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
   noise. They were kept since they do strictly less work.
