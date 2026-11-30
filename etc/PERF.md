@@ -57,6 +57,10 @@ across runs.
   moved between 1.061 and 1.088 within an hour, and the timing median stayed at 1.09 for builds
   the profiles told apart. Changes below about 1.5% are judged by alternating runs and by the
   profile area they touch (memcpy, frames), not by a single ratio.
+- **A busy window:** in the window 82f6e1d was measured in, HEAD alone read between 1.051
+  and 1.098; four alternating rounds put the change ahead in three, by 0.7% on average. It was
+  kept because a hit does strictly less work and an entry keyed by the full hash cannot be
+  wrong, not because the benchmark resolved it.
 - **Baselines from the same window:** a profile of the old build kept from an earlier session
   is not a baseline. The block cache looked even against a HEAD profile taken on the idle
   machine and was 2% slower against HEAD recorded alternately with it. Each variant is now
@@ -187,6 +191,7 @@ Each row gives the yevm/evm2 median after the change. Rows down to ea134dd were 
 | 96ecfa8 | Small memory growth without `memset`; CALLDATALOAD as one load | profile: memcpy 1.4× → 1.25× evm2's |
 | f841373 | Call frames built on the call stack and dropped in place, not moved | profile: 1.075 → 1.057 |
 | 4d073b8 | A frame's EIP-7702 delegation read from the code it loaded, not looked up again | profile: 1.055 → 1.050 (5 rounds each); 1.07× |
+| 82f6e1d | Recent jump tables in a 256-slot direct-mapped array in front of the map | profile: 1.079 → 1.072 (4 rounds each) |
 
 The exec-block changes (104bcb7, fastest pass; 04bfad4, post-state comparison) are
 measurement changes only.
@@ -252,6 +257,12 @@ measurement changes only.
   1.041: `Evm::run` lost what `step` and the out-of-line CALL and RETURN functions gained. Code
   size was not costing the loop anything, and the interpreter core measured at parity with
   evm2's (−39 and −74 samples) in the same profiles.
+- **A synchronous executor (not built).** The executor is `async` so that yevm can fetch
+  missing state; over reth, state never misses. A precise profile attributed by source line
+  showed no cost of the async machinery itself: the executor's and `prepare`'s samples were the
+  jump-table lookup by code hash (about a quarter), `Arc` reference counts, moving and matching
+  call results, and many lines of 1–3 samples. A synchronous executor would keep all of them, so
+  it was not built. The lookup was made cheaper instead (82f6e1d).
 - **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
   delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
   noise. They were kept since they do strictly less work.
