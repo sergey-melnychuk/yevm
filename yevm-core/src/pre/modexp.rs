@@ -231,8 +231,10 @@ mod tests {
             cases.push((p + U256::from(5)).to_be_bytes_vec());
             cases.push(vec![7]);
             for base in cases {
-                let expected = BigUint::from_bytes_be(&base)
-                    .modpow(&BigUint::from_bytes_be(&exp), &BigUint::from_bytes_be(&modulus));
+                let expected = BigUint::from_bytes_be(&base).modpow(
+                    &BigUint::from_bytes_be(&exp),
+                    &BigUint::from_bytes_be(&modulus),
+                );
                 let mut expected_bytes = [0u8; 32];
                 let be = expected.to_bytes_be();
                 expected_bytes[32 - be.len()..].copy_from_slice(&be);

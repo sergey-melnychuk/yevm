@@ -349,11 +349,9 @@ impl<'a> YevmEvm<'a> {
         let gas = *outcome.gas();
         let (status, output, created_address) = match outcome {
             CallResult::Done { status, ret, .. } => (!status.is_zero(), Bytes::from(ret.0), None),
-            CallResult::Created { acc, code, .. } => (
-                true,
-                Bytes::from(code.0),
-                Some(convert::address(&acc)),
-            ),
+            CallResult::Created { acc, code, .. } => {
+                (true, Bytes::from(code.0), Some(convert::address(&acc)))
+            }
         };
         let gas_used = u64::try_from(gas.finalized).unwrap_or_default();
         // Amsterdam: the gas before refunds includes state gas, which the block counts apart
