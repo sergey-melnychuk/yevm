@@ -840,7 +840,8 @@ impl Executor {
 
         // prepare() takes a checkpoint to be able to revert,
         // so all state mutations must come AFTER that to be included.
-        let mut frame = prepare(
+        prepare(
+            &mut self.callstack,
             frame_head.clone(),
             self.call.clone(),
             mode,
@@ -852,6 +853,7 @@ impl Executor {
             chain,
         )
         .await?;
+        let mut frame = self.callstack.pop().expect("prepare pushes the frame");
         // Amsterdam: a system call also gets a reservoir for the slots it may set.
         if self.system && head.spec.state_gas() {
             frame.evm.gas = frame.evm.gas.with_state(16 * crate::gas::STORAGE_SET);
@@ -1162,7 +1164,7 @@ impl Executor {
                     });
                     last_popped_checkpoint = Some(this.checkpoint);
                     last_new_account = this.new_account;
-                    self.callstack.pop();
+                    drop_top(&mut self.callstack);
                 }
                 StepResult::Call(call, mode) => {
                     if state.records_trace() {
@@ -1373,11 +1375,15 @@ impl Executor {
                     // EIP-211: clear return data buffer when making a new call
                     this.evm.ret.clear();
 
-                    let mut frame = prepare(
+                    // The child frame is built on the call stack, where it runs, rather than
+                    // moved there.
+                    let parent = this.ctx;
+                    prepare(
+                        &mut self.callstack,
                         frame_head.clone(),
                         call,
                         mode,
-                        Some(&this.ctx),
+                        Some(&parent),
                         tx.chain_id.to(),
                         self.effective_gas_price,
                         tx.blob_versioned_hashes.clone(),
@@ -1385,6 +1391,9 @@ impl Executor {
                         chain,
                     )
                     .await?;
+                    let [.., this, frame] = self.callstack.as_mut_slice() else {
+                        unreachable!("a child frame above its parent");
+                    };
                     // The frame owns the call now.
                     let (child_gas, child_value, child_by, child_to) =
                         (frame.call.gas, frame.call.eth, frame.call.by, frame.call.to);
@@ -1392,6 +1401,8 @@ impl Executor {
                     // so that reverting the child frame undoes create + value transfer.
                     frame.checkpoint = checkpoint;
                     if frame.ctx.depth > MAX_CALL_DEPTH {
+                        drop_top(&mut self.callstack);
+                        let this = self.callstack.last_mut().expect("the parent frame");
                         state.revert_to(checkpoint);
                         // Return child gas (not consumed on depth failure)
                         this.evm.gas.spent -= child_gas as i64;
@@ -1417,6 +1428,8 @@ impl Executor {
 
                         let gte = lift(|[a, b]| if a >= b { U256::ONE } else { U256::ZERO });
                         if gte([by0, child_value]).is_zero() {
+                            drop_top(&mut self.callstack);
+                            let this = self.callstack.last_mut().expect("the parent frame");
                             state.revert_to(checkpoint);
                             // Return child gas (not consumed on balance failure)
                             this.evm.gas.spent -= child_gas as i64;
@@ -1455,7 +1468,6 @@ impl Executor {
                         this.evm.gas.state = 0;
                         frame.new_account = new_account;
                     }
-                    self.callstack.push(frame);
                 }
                 StepResult::Return(ret) => {
                     if state.records_trace() {
@@ -1516,7 +1528,7 @@ impl Executor {
                         }
                     });
                     last_new_account = this.new_account;
-                    self.callstack.pop();
+                    drop_top(&mut self.callstack);
                 }
                 StepResult::Revert(ret) => {
                     if state.records_trace() {
@@ -1535,7 +1547,7 @@ impl Executor {
                         gas,
                     });
                     last_new_account = this.new_account;
-                    self.callstack.pop();
+                    drop_top(&mut self.callstack);
                 }
                 StepResult::Halt(reason) => {
                     state.emit(Event::Halt(reason, this.evm.gas.limit.max(0) as u64));
@@ -1549,7 +1561,7 @@ impl Executor {
                         gas: this.evm.gas,
                     });
                     last_new_account = this.new_account;
-                    self.callstack.pop();
+                    drop_top(&mut self.callstack);
                 }
                 StepResult::Fetch(f) => {
                     fetch(f, state, chain).await?;
@@ -1672,8 +1684,15 @@ impl Executor {
     }
 }
 
+/// Drops the top frame where it is, without moving it out as `pop` does.
+fn drop_top(callstack: &mut Vec<CallFrame>) {
+    callstack.truncate(callstack.len().saturating_sub(1));
+}
+
+/// Pushes the frame of `call` onto `callstack`.
 #[allow(clippy::too_many_arguments)]
 async fn prepare(
+    callstack: &mut Vec<CallFrame>,
     head: Arc<Head>,
     mut call: Call,
     mode: CallMode,
@@ -1683,7 +1702,7 @@ async fn prepare(
     blob_hashes: Vec<Int>,
     state: &mut impl State,
     chain: &impl Chain,
-) -> Result<CallFrame> {
+) -> Result<()> {
     let is_create = matches!(mode, CallMode::Create(_) | CallMode::Create2(_));
     // The code hash, when the code is deployed code, keys its cached jump table.
     let (code, code_hash): (Code, Option<Int>) = if is_create {
@@ -1755,7 +1774,7 @@ async fn prepare(
     };
     let is_create = matches!(mode, CallMode::Create(_) | CallMode::Create2(_));
     let checkpoint = state.checkpoint();
-    Ok(CallFrame {
+    callstack.push(CallFrame {
         call,
         evm,
         ctx,
@@ -1763,7 +1782,8 @@ async fn prepare(
         target: (0, 0),
         is_create,
         new_account: false,
-    })
+    });
+    Ok(())
 }
 
 #[cfg(test)]

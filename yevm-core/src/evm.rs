@@ -235,6 +235,7 @@ impl Gas {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Context {
     pub origin: Acc,
     pub is_static: bool,
