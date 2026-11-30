@@ -1,11 +1,16 @@
 # yevm — Performance
 
 yevm is written to be read: it is a way to learn how the EVM works, it runs in the browser and on
-small devices, and yevm-core has no `unsafe` code (`#![forbid(unsafe_code)]`). The performance
-work here stops where going further would cost that simplicity.
+small devices, and on its main line yevm-core has no `unsafe` code (`#![forbid(unsafe_code)]`).
+The performance work there stops where going further would cost that simplicity.
+
+The `maxperf` branch drops that limit to see how close yevm can get to evm2. It allows `unsafe`
+in the interpreter's hot paths (each use states why it is sound) and trades some simplicity for
+speed.
 
 **Where it stands:** on mainnet blocks inside reth, yevm takes about **1.2×** evm2's time
-outside state reads (2.41× when this round started), and its receipts match evm2's in every block.
+outside state reads on branch `amsterdam` (2.41× when that round started), and about
+**1.07–1.09×** on branch `maxperf`. Its receipts match evm2's in every block on both.
 
 ---
 
@@ -23,10 +28,12 @@ same pre-block state with three engines:
 cargo run --profile maxperf -p yevm-reth --bin exec-block -- <datadir> 26493712..26493811
 ```
 
-- Range: 100 consecutive mainnet blocks (26493712..26493811).
+- Range: 100 consecutive mainnet blocks (26493712..26493811 on `amsterdam`; see below for
+  `maxperf`).
 - Allocator: jemalloc, the node's allocator, for every engine.
 - Passes: each engine runs each block twice and keeps the warm pass. `EXEC_BLOCK_PASSES=<n>`
-  runs n passes and keeps the last, for profiling.
+  runs n passes. On `maxperf`, each engine keeps its fastest pass (the one least disturbed by
+  other work on the machine); on `amsterdam`, the last.
 - Pinning: runs are pinned to four performance cores with `taskset`. On a hybrid CPU, a run
   that lands on efficiency cores is meaningless.
 - Metric: for each block, yevm's time outside state reads divided by evm2's, with the median,
@@ -42,6 +49,13 @@ frames, alloc).
 Run-to-run noise is several percent. In the last two runs, evm2 alone took between 1859 ms and
 2086 ms of execution on the same blocks. Compare ratios from the same run, not milliseconds
 across runs.
+
+- **Ratio noise:** even with the fastest of four passes, the median ratio moves by about ±0.01
+  between runs, so a change worth less than about 1% does not show. Changes that small were
+  judged by repeated, alternating runs of the old and new builds, and by profiles.
+- **Ranges:** a ratio belongs to its range. A node prunes the history needed to replay old
+  blocks, so `maxperf` moved from 26513000..26513099 to 26523500..26523599 midway; the same
+  build measured 1.10–1.12 on the second range.
 
 ---
 
@@ -128,7 +142,99 @@ An account's code is a `Code`, a wrapper around `alloy_primitives::Bytes`.
 
 ---
 
+## Branch `maxperf`
+
+Each row gives the yevm/evm2 median after the change. Rows down to ea134dd were measured on
+26513000..26513099, the rest on 26523500..26523599.
+
+| Commit | Change | yevm/evm2 |
+|--------|--------|-----------|
+| — | starting point (3c27b24, on `amsterdam`'s range) | 1.21× |
+| 1a8daa1 | Raw-pointer stack; state and copy instructions on the fast path | 1.16× |
+| ded564c | Word-wise comparison of addresses and words; journal reused across blocks | 1.17× |
+| 0b595e1 | EIP-7702 authorities taken from reth, which already recovered them | 1.13× |
+| ac3a2d6 | Jump table looked up once per run; addresses and words hashed word by word | 1.13× |
+| ff4027c | Stack capacity fixed on the fast path; PUSH values built from 8-byte loads | 1.10× |
+| 7ed0ab1 | SWAP through registers; the fast-path `match` covers every opcode | 1.11× |
+| ea134dd | Opcodes and PUSH data read from code padded with 33 zero bytes, without bound checks | 1.11× |
+| 516da46 | SSTORE reads, prices and writes its slot in one lookup; tracing step boxed | 1.09–1.10× |
+| 7ba8d15 | Commit skips unchanged accounts without converting them | (with 516da46) |
+| eac3c74 | MODEXP inverts field elements instead of exponentiating, as evm2 does | 1.08× |
+| 4972738 | LOG, RETURN and REVERT copy their data from memory once | 1.09× |
+| 569fa30 | Logs, outputs and precompile results moved instead of copied | 1.09–1.10× |
+| 448b4c9 | Deployed code hashed once (reth's bytecode is seeded with yevm's hash) | profile: keccak at parity |
+| 3214ee6 | CALLDATALOAD of a whole word copies a constant length | 1.08–1.09× |
+
+The exec-block change (104bcb7, fastest pass) is a measurement change only.
+
+### What paid off
+
+- **The fast path:** a raw-pointer stack and code padded past its end let the hot loop run
+  without bound checks, and PUSH, SWAP and DUP work on registers and 8-byte loads. Together
+  with fewer state lookups, this took most of the branch's gain (1.21× → 1.10×).
+- **MODEXP:** contracts invert field elements as `base^(p - 2) mod p`. For the six well-known
+  256-bit primes (BN254, secp256k1 and secp256r1 fields and orders), yevm now computes the
+  inverse with the extended Euclidean algorithm. MODEXP had been about 5% of yevm's time on the
+  range, 16 times evm2's; the shortcut cut total execution time by about 3% and brought
+  precompiles to parity.
+- **Deployed code hashed twice:** yevm hashed new code when it deployed it, and the bytecode
+  handed to reth hashed it again. Seeding it with yevm's hash brought keccak to parity.
+
+### What did not
+
+- **Keeping the journal across a block's transactions.** yevm clears its journal per
+  transaction and reloads every account and slot it touches through reth's cache, about 3% of
+  its time. A version that kept the journal (tracking the accounts each transaction touched,
+  for commit and for the per-transaction reset) passed every test, but was no faster and was
+  reverted. Hot contracts (tokens, pools) are touched by most transactions, so their storage
+  maps grow over the block, and resetting each slot's original value and warmth and scanning
+  for changed slots then costs more per transaction than the reloads saved. It would pay off
+  with per-slot epochs and per-transaction lists of changed slots, which is a redesign of the
+  journal.
+- **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
+  delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
+  noise. They were kept since they do strictly less work.
+- **Hash functions:** foldhash already folds two 64-bit words per multiply, so hashing a
+  32-byte key takes two multiplies. A lookup costs its cache misses, not its hash, and an
+  unseeded weaker hash would let contracts choose colliding storage keys. Fewer lookups is
+  what helps.
+
+---
+
 ## Where the remaining time goes
+
+### On `maxperf`
+
+This profile was taken at 448b4c9, over 20 blocks of 26523500..26523599, six passes each. evm2's
+precompile figure leaves out the one-time load of the KZG trusted setup (about 4,400 samples),
+which says nothing about steady-state speed.
+
+| Area | evm2 | yevm | yevm − evm2 |
+|------|-----:|-----:|-----:|
+| Interpreter core | 13628 | 13819 | +191 |
+| Precompiles | ~3630 | 3613 | ~0 |
+| State (caches, maps) | 2132 | 2775 | +643 |
+| Calls / frames | 566 | 954 | +388 |
+| memcpy / memcmp | 669 | 902 | +233 |
+| Keccak | 912 | 930 | +18 |
+| Tx / block setup | 475 | 560 | +85 |
+| Allocation | 515 | 562 | +47 |
+| Other | 72 | 83 | +11 |
+| **Total** | ~22600 | 24198 | ~+1600 (1.07×) |
+
+- **State (~2.5%):** per-transaction reloads through reth's cache, and more account lookups per
+  CALL than evm2 (warmth, delegation, code, size and balance are each a lookup).
+- **Calls and frames (~1.7%):** a 712-byte call frame moves out of the async `prepare` and into
+  the callstack, and each frame looks up its jump table by code hash.
+- **memcpy (~1%):** mostly calldata and memory copies the EVM requires, plus the frame moves.
+- **Interpreter (~0.8%):** the loop keeps gas, the stack pointer and the stack base in
+  registers, and dispatch is a single indirect jump. evm2's table dispatch (stable Rust, no
+  tail calls) is not fundamentally different.
+
+No area has a hotspot left: the gap is spread over dozens of places worth 0.1–0.5% each, below
+what the benchmark resolves.
+
+### On `amsterdam`
 
 This profile was taken late in the round, at about 1.16×. It counts cycles samples in execution
 only, outside state reads, over the 100 blocks.
@@ -186,13 +292,14 @@ went from 0.36 s to 0.077 s.
 
 ## Possible next steps, and why they were not taken
 
-Each step below would close part of the remaining gap. None was taken, because each would
-cost readability, portability or the no-`unsafe` rule, which matter more for yevm than the last
-20%.
+Each step below would close part of the remaining gap. None was taken on the main line, because
+each would cost readability, portability or the no-`unsafe` rule, which matter more for yevm
+than the last 20%. `maxperf` took the first one; its own remaining options follow the list.
 
 - **Raw-pointer stack, unchecked operand access.**
   - Gain: about 0.05×. It was built and measured (6bee1b4, 1.16×) and then removed.
   - Cost: needs `unsafe` in the hottest loop of the code people read to learn the EVM.
+  - On `maxperf`: taken (1a8daa1, ff4027c, ea134dd).
 - **Threaded or tail-call dispatch.** Each handler would jump straight to the next handler
   instead of returning to a central `match`.
   - Gain: part of the ~6% interpreter gap, which is mostly dispatch and bound checks.
@@ -231,3 +338,21 @@ cost readability, portability or the no-`unsafe` rule, which matter more for yev
 - **Quieter measurements.** Longer ranges, more passes, an otherwise idle machine.
   - Gain: tighter numbers for the current state; nothing for the code.
   - When: worth doing before quoting a ratio more precise than "about 1.2×".
+
+### On `maxperf`
+
+At 1.07–1.09×, each remaining step is structural, would take days, and risks correctness. Taken
+together they would bring yevm to about parity, not clearly ahead.
+
+- **A journal kept across a block's transactions.**
+  - Gain: about 1.5–3%, the part of the per-transaction reloads that repeat within a block.
+  - Cost: per-slot epochs and per-transaction lists of changed slots, so that neither the reset
+    nor commit scans a hot contract's whole storage (see "What did not").
+- **Call frames that do not move.**
+  - Gain: about 1–2%.
+  - Cost: a redesigned executor loop, with frames built in place on the callstack and fewer
+    lookups per CALL (one account load that answers warmth, delegation, code and balance).
+- **Jump tables kept with the code.**
+  - Gain: about 0.5%, the per-frame lookup by code hash.
+  - Cost: `Code` would carry its analysis, as evm2's bytecode does, and every code path that
+    builds or replaces code would have to keep the two together.
