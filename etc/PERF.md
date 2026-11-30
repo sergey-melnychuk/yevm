@@ -225,6 +225,15 @@ measurement changes only.
   would be reused by every later transaction calling it. All tests passed, but the profile ratio
   was 1.078 and 1.067 against 1.054 and 1.074: allocation grew with the per-transaction slot
   lists, and frame time did not fall.
+- **A block cache under the journal.** The journal stayed per transaction; below it, the
+  adapter kept every account and slot the block had read, already converted, and updated it
+  with what `commit_in_place` committed (any other write to the overlay cleared it). It replaced
+  the `originals` map, and jump tables came from the overlay's code map. All tests passed and
+  every block matched evm2's post-state. Loads through reth's cache fell to about 40% (174 to 66
+  samples per 10,000 of evm2's), but the new cache's own slot lookups cost as much (18 to 127),
+  and state time overall did not move (7,381 against 7,355). The profile ratio was 1.079, and
+  the timing median 1.08. The reload cost was the hash lookup itself, not cloning or
+  converting, so a second map in front of reth's costs the same.
 - **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
   delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
   noise. They were kept since they do strictly less work.
