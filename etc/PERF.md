@@ -50,6 +50,10 @@ Run-to-run noise is several percent. In the last two runs, evm2 alone took betwe
 2086 ms of execution on the same blocks. Compare ratios from the same run, not milliseconds
 across runs.
 
+- **Load on the bench machine:** with the node it hosts busy, the profile ratio of one build
+  moved between 1.061 and 1.088 within an hour, and the timing median stayed at 1.09 for builds
+  the profiles told apart. Changes below about 1.5% are judged by alternating runs and by the
+  profile area they touch (memcpy, frames), not by a single ratio.
 - **Ratio noise:** even with the fastest of four passes, the median ratio moves by about ±0.01
   between runs, so a change worth less than about 1% does not show. Changes that small were
   judged by repeated, alternating runs of the old and new builds, and by profiles.
@@ -173,6 +177,8 @@ Each row gives the yevm/evm2 median after the change. Rows down to ea134dd were 
 | 569fa30 | Logs, outputs and precompile results moved instead of copied | 1.09–1.10× |
 | 448b4c9 | Deployed code hashed once (reth's bytecode is seeded with yevm's hash) | profile: keccak at parity |
 | 3214ee6 | CALLDATALOAD of a whole word copies a constant length | 1.08–1.09× |
+| 96ecfa8 | Small memory growth without `memset`; CALLDATALOAD as one load | profile: memcpy 1.4× → 1.25× evm2's |
+| f841373 | Call frames built on the call stack and dropped in place, not moved | profile: 1.075 → 1.057 |
 
 The exec-block changes (104bcb7, fastest pass; 04bfad4, post-state comparison) are
 measurement changes only.
@@ -207,6 +213,11 @@ measurement changes only.
   (profile ratio 1.074 and 1.083 against 1.081 and 1.065 without it): a load that hits reth's
   in-memory cache is cheap, and the epoch checks and larger maps cost about as much. It was not
   committed.
+- **Jump tables kept with the account.** `prepare` looked up each frame's jump table by code
+  hash, about 1% of yevm's time, mostly a cache miss. Keeping the table in the journal entry
+  next to the code passed every test but was slower (profile ratio 1.084 and 1.075 against
+  1.061 and 1.066): few frames run an account's code twice in a transaction, and every entry
+  grew by 48 bytes.
 - **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
   delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
   noise. They were kept since they do strictly less work.
