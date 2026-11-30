@@ -1059,8 +1059,14 @@ impl Evm {
                     if let Ok(offset) = usize::try_from(offset)
                         && offset < data.len()
                     {
-                        let len = (data.len() - offset).min(32);
-                        bytes[..len].copy_from_slice(&data[offset..offset + len]);
+                        // A whole word copies with a constant length, in one load, instead
+                        // of calling memcpy for a variable one.
+                        if let Some(word) = data.get(offset..offset + 32) {
+                            bytes.copy_from_slice(word);
+                        } else {
+                            let len = data.len() - offset;
+                            bytes[..len].copy_from_slice(&data[offset..]);
+                        }
                     }
                     U256::from_be_bytes(bytes)
                 }),
