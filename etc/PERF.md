@@ -57,6 +57,10 @@ across runs.
   moved between 1.061 and 1.088 within an hour, and the timing median stayed at 1.09 for builds
   the profiles told apart. Changes below about 1.5% are judged by alternating runs and by the
   profile area they touch (memcpy, frames), not by a single ratio.
+- **Baselines from the same window:** a profile of the old build kept from an earlier session
+  is not a baseline. The block cache looked even against a HEAD profile taken on the idle
+  machine and was 2% slower against HEAD recorded alternately with it. Each variant is now
+  built once into its own binary, and the binaries are recorded in turn, several rounds each.
 - **Ratio noise:** even with the fastest of four passes, the median ratio moves by about ±0.01
   between runs, so a change worth less than about 1% does not show. Changes that small were
   judged by repeated, alternating runs of the old and new builds, and by profiles.
@@ -182,6 +186,7 @@ Each row gives the yevm/evm2 median after the change. Rows down to ea134dd were 
 | 3214ee6 | CALLDATALOAD of a whole word copies a constant length | 1.08–1.09× |
 | 96ecfa8 | Small memory growth without `memset`; CALLDATALOAD as one load | profile: memcpy 1.4× → 1.25× evm2's |
 | f841373 | Call frames built on the call stack and dropped in place, not moved | profile: 1.075 → 1.057 |
+| 4d073b8 | A frame's EIP-7702 delegation read from the code it loaded, not looked up again | profile: 1.055 → 1.050 (5 rounds each); 1.07× |
 
 The exec-block changes (104bcb7, fastest pass; 04bfad4, post-state comparison) are
 measurement changes only.
@@ -230,10 +235,16 @@ measurement changes only.
   with what `commit_in_place` committed (any other write to the overlay cleared it). It replaced
   the `originals` map, and jump tables came from the overlay's code map. All tests passed and
   every block matched evm2's post-state. Loads through reth's cache fell to about 40% (174 to 66
-  samples per 10,000 of evm2's), but the new cache's own slot lookups cost as much (18 to 127),
-  and state time overall did not move (7,381 against 7,355). The profile ratio was 1.079, and
-  the timing median 1.08. The reload cost was the hash lookup itself, not cloning or
-  converting, so a second map in front of reth's costs the same.
+  samples per 10,000 of evm2's), but the new cache's own slot lookups cost as much (18 to 127).
+  Measured against a profile of HEAD taken on the idle machine, it first looked even; recorded
+  alternately with HEAD it was about 2% slower (1.070 and 1.068 against 1.057 and 1.038). The
+  reload cost is the hash lookup itself, not cloning or converting, so a second map in front of
+  reth's only adds one.
+- **Code that carries its jump table.** With the block cache keeping one `Code` per contract for
+  the block, `Code` held its jump table once a frame had found it, so later frames skipped the
+  lookup by code hash. Frames got cheaper (`prepare` and the account map about 110 samples per
+  10,000 of evm2's), but `Evm::run` got slower by more, both with the bytes behind the `Arc`
+  and kept inline: profile ratio 1.100 and 1.126, recorded alternately with HEAD.
 - **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
   delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
   noise. They were kept since they do strictly less work.
