@@ -13,6 +13,24 @@ pub struct Account {
     pub code: (Code, Int),
 }
 
+impl Account {
+    /// Whether the account is empty (EIP-161): no balance, no nonce and no code.
+    pub fn is_empty(&self) -> bool {
+        self.value.is_zero() && self.nonce.is_zero() && self.code.0.is_empty()
+    }
+}
+
+/// An account a call instruction calls, see [`State::call_target`].
+#[derive(Clone, Debug)]
+pub struct CallTarget {
+    /// Whether the account is cold (EIP-2929).
+    pub cold: bool,
+    /// Whether the account is empty (EIP-161).
+    pub empty: bool,
+    /// The account's code and its hash.
+    pub code: (Code, Int),
+}
+
 /// Contract code, shared: cloning an account, reading its code or running it in a call frame
 /// copies nothing. Serialized like [`Buf`], as 0x-prefixed hex.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -277,6 +295,18 @@ pub trait State {
     /// `acc`'s code to run in a call frame, with its hash.
     fn frame_code(&mut self, acc: &Acc) -> Option<(Code, Int)> {
         self.code(acc)
+    }
+
+    /// What a call instruction needs to know about the account it calls, if loaded: whether it
+    /// is cold, whether it is empty, and its code. States answer it with one lookup where they
+    /// can. Like [`Self::acc`], records no read in a trace.
+    fn call_target(&mut self, acc: &Acc) -> Option<CallTarget> {
+        let account = self.acc(acc)?;
+        Some(CallTarget {
+            cold: self.is_cold_acc(acc),
+            empty: account.is_empty(),
+            code: account.code,
+        })
     }
 
     /// Returns the jump table of `code`, whose hash is `hash`. States may cache it by hash.

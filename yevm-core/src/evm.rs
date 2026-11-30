@@ -347,6 +347,9 @@ pub struct Evm {
     /// Whether the call or create the instruction yields charged a new account's state gas,
     /// which is credited back if the child fails (EIP-8037).
     pub new_account_charged: bool,
+    /// The code (and its hash) the frame of the call the instruction yields will run, loaded
+    /// by the instruction with the account it calls, so the executor need not look it up again.
+    pub(crate) callee_code: Option<(Code, Int)>,
     /// Accounts and slots the instruction read (EIP-7928), recorded in the state once it
     /// completes or halts.
     pub(crate) pending_access: Vec<Acc>,
@@ -403,6 +406,7 @@ impl Evm {
             pending_spill: 0,
             pending_state_credit: 0,
             new_account_charged: false,
+            callee_code: None,
             pending_access: Vec::new(),
             pending_access_keys: Vec::new(),
             pending_acc_warmup: [Acc::ZERO; 2],
@@ -499,6 +503,7 @@ impl Evm {
         self.pending_spill = 0;
         self.pending_state_credit = 0;
         self.new_account_charged = false;
+        self.callee_code = None;
         self.pending_access.clear();
         self.pending_access_keys.clear();
         self.pending_acc_count = 0;

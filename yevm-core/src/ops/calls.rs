@@ -6,7 +6,7 @@ use crate::{
     Call,
     evm::{self, CallMode, Context, Evm, EvmResult, EvmYield, Fetch, HaltReason},
     misc::{create_address, create2_address, is_precompile},
-    state::State,
+    state::{Code, State},
 };
 
 /// Loads the creator and the created address, which Amsterdam's checks read. Instructions
@@ -43,13 +43,80 @@ fn create_fails_early<S: State>(
     Ok(false)
 }
 
+/// The account a call instruction calls, and the account its code delegates to (EIP-7702),
+/// each looked up once.
+struct Callee {
+    /// Whether the called account is cold.
+    cold: bool,
+    /// Whether the called account is empty (EIP-161), or not loaded.
+    empty: bool,
+    /// The account the called account delegates to, and whether it is cold once the called
+    /// account is warm (an account may delegate to itself).
+    delegate: Option<(Acc, bool)>,
+    /// The code the call's frame runs, with its hash: the delegate's code if the called account
+    /// delegates, its own otherwise. `None` if the called account is not loaded.
+    code: Option<(Code, Int)>,
+}
+
+/// Looks up `address`, the account a call instruction calls, and the account it delegates to.
+/// Asks for either to be fetched if it is not loaded, except that the called account need not
+/// be loaded unless `needs_account` (address zero and precompiles can be called without one).
+fn load_callee<S: State>(state: &mut S, address: &Acc, needs_account: bool) -> EvmResult<Callee> {
+    let Some(target) = state.call_target(address) else {
+        if needs_account {
+            return Err(EvmYield::Fetch(Fetch::Account(*address)));
+        }
+        return Ok(Callee {
+            cold: state.is_cold_acc(address),
+            empty: true,
+            delegate: None,
+            code: None,
+        });
+    };
+    // The account's code does not change before the access is charged.
+    let Some(delegate) = target.code.0.delegation() else {
+        return Ok(Callee {
+            cold: target.cold,
+            empty: target.empty,
+            delegate: None,
+            code: Some(target.code),
+        });
+    };
+    let Some(inner) = state.call_target(&delegate) else {
+        return Err(EvmYield::Fetch(Fetch::Account(delegate)));
+    };
+    Ok(Callee {
+        cold: target.cold,
+        empty: target.empty,
+        delegate: Some((delegate, inner.cold && delegate != *address)),
+        code: Some(inner.code),
+    })
+}
+
+/// Charges the access to the called account and to its delegate (EIP-2929, EIP-7702), warming
+/// each that is cold once the instruction completes.
+fn charge_callee_access(evm: &mut Evm, address: &Acc, callee: &Callee) -> EvmResult<()> {
+    let cold_account = evm.spec().cold_account();
+    if callee.cold {
+        evm.warm_acc(address);
+    }
+    evm.gas_charge(if callee.cold { cold_account } else { 100 })?;
+    if let Some((delegate, cold)) = callee.delegate {
+        if cold {
+            evm.warm_acc(&delegate);
+        }
+        evm.gas_charge(if cold { cold_account } else { 100 })?;
+    }
+    Ok(())
+}
+
 /// EIP-7928 (Amsterdam): what a call reads once its gas checks pass. The target's account (its
 /// code address for CALLCODE and DELEGATECALL) is read once the access, value and memory costs
 /// are covered, and a delegated target's code address once its access is covered too.
-fn record_call_access<S: State>(
+fn record_call_access(
     evm: &mut Evm,
-    state: &mut S,
     address: &Acc,
+    callee: &Callee,
     value: Int,
     regions: &[(usize, usize)],
 ) {
@@ -57,7 +124,7 @@ fn record_call_access<S: State>(
     if !spec.state_gas() {
         return;
     }
-    let access = if state.is_cold_acc(address) {
+    let access = if callee.cold {
         spec.cold_account()
     } else {
         100
@@ -72,8 +139,7 @@ fn record_call_access<S: State>(
         return;
     }
     evm.access(address);
-    if let Some(delegate) = state.auth(address) {
-        let cold = delegate != *address && state.is_cold_acc(&delegate);
+    if let Some((delegate, cold)) = callee.delegate {
         let extra = if cold { spec.cold_account() } else { 100 };
         if evm.gas_remaining() >= first + extra {
             evm.access(&delegate);
@@ -159,47 +225,23 @@ pub fn call<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S) -> 
     let (ret_offset, ret_size) = (ret_offset.as_usize(), ret_size.as_usize());
     let address: Acc = address.to();
 
-    if !state.has_acc(&ctx.this) {
+    // The executor takes the value from the caller's balance.
+    if !value.is_zero() && !state.has_acc(&ctx.this) {
         return Err(EvmYield::Fetch(Fetch::Account(ctx.this)));
     }
-    if !state.has_acc(&address) {
-        return Err(EvmYield::Fetch(Fetch::Account(address)));
-    }
-    // The account's code does not change before the access is charged below.
-    let delegate = state.auth(&address);
-    if let Some(delegate) = delegate
-        && !state.has_acc(&delegate)
-    {
-        return Err(EvmYield::Fetch(Fetch::Account(delegate)));
-    }
+    let callee = load_callee(state, &address, true)?;
 
     if !(ctx.is_static && !value.is_zero()) {
         record_call_access(
             evm,
-            state,
             &address,
+            &callee,
             value,
             &[(args_offset, args_size), (ret_offset, ret_size)],
         );
     }
     // EIP-2929: warm/cold address access (use pending warm to survive Fetch+reset)
-    let access_cost: i64 = if state.is_cold_acc(&address) {
-        evm.spec().cold_account()
-    } else {
-        100
-    };
-    evm.warm_acc(&address);
-    evm.gas_charge(access_cost)?;
-
-    if let Some(delegate) = delegate {
-        let access_cost: i64 = if evm.is_cold_acc(&*state, &delegate) {
-            evm.spec().cold_account()
-        } else {
-            100
-        };
-        evm.warm_acc(&delegate);
-        evm.gas_charge(access_cost)?;
-    };
+    charge_callee_access(evm, &address, &callee)?;
 
     // Value transfer cost
     let has_value = !value.is_zero();
@@ -214,13 +256,7 @@ pub fn call<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S) -> 
     // Applies to ALL addresses including precompiles — if the precompile address
     // is empty in the state, the 25000 cost is charged just like any other address.
     if has_value {
-        if !state.has_acc(&address) {
-            return Err(EvmYield::Fetch(Fetch::Account(address)));
-        }
-        let is_empty = state
-            .acc(&address)
-            .map(|a| a.value.is_zero() && a.nonce.is_zero() && a.code.0.is_empty())
-            .unwrap_or(true);
+        let is_empty = callee.empty;
         if is_empty && evm.spec().state_gas() {
             // EIP-8037: state gas for the new account, given back if the call fails.
             evm.state_charge(crate::gas::NEW_ACCOUNT)?;
@@ -255,6 +291,7 @@ pub fn call<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S) -> 
         data: data.into(),
     };
 
+    evm.callee_code = callee.code;
     Err(EvmYield::Call(call, CallMode::Call(ret_offset, ret_size)))
 }
 
@@ -277,41 +314,16 @@ pub fn callcode<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S)
     let is_precompile = is_precompile(&address);
     // Address 0 has no account but can be called (empty code returns success)
     let needs_account = address != Acc::ZERO && !is_precompile;
-    if needs_account && !state.has_acc(&address) {
-        return Err(EvmYield::Fetch(Fetch::Account(address)));
-    };
-    // The account's code does not change before the access is charged below.
-    let delegate = state.auth(&address);
-    if let Some(delegate) = delegate
-        && !state.has_acc(&delegate)
-    {
-        return Err(EvmYield::Fetch(Fetch::Account(delegate)));
-    }
+    let callee = load_callee(state, &address, needs_account)?;
 
     record_call_access(
         evm,
-        state,
         &address,
+        &callee,
         value,
         &[(args_offset, args_size), (ret_offset, ret_size)],
     );
-    let access_cost: i64 = if state.is_cold_acc(&address) {
-        evm.spec().cold_account()
-    } else {
-        100
-    };
-    evm.warm_acc(&address);
-    evm.gas_charge(access_cost)?;
-
-    if let Some(delegate) = delegate {
-        let access_cost: i64 = if evm.is_cold_acc(&*state, &delegate) {
-            evm.spec().cold_account()
-        } else {
-            100
-        };
-        evm.warm_acc(&delegate);
-        evm.gas_charge(access_cost)?;
-    };
+    charge_callee_access(evm, &address, &callee)?;
 
     evm.mem_expand_max(&[(args_offset, args_size), (ret_offset, ret_size)])?;
 
@@ -340,6 +352,7 @@ pub fn callcode<S: State>(evm: &mut Evm, ctx: &Context, _: &Call, state: &mut S)
         data: data.into(),
     };
 
+    evm.callee_code = callee.code;
     Err(EvmYield::Call(
         call,
         CallMode::CallCode(ret_offset, ret_size),
@@ -377,41 +390,16 @@ pub fn delegatecall<S: State>(
     let is_precompile = is_precompile(&address);
     // Address 0 has no account but can be called (empty code returns success)
     let needs_account = address != Acc::ZERO && !is_precompile;
-    if needs_account && !state.has_acc(&address) {
-        return Err(EvmYield::Fetch(Fetch::Account(address)));
-    };
-    // The account's code does not change before the access is charged below.
-    let delegate = state.auth(&address);
-    if let Some(delegate) = delegate
-        && !state.has_acc(&delegate)
-    {
-        return Err(EvmYield::Fetch(Fetch::Account(delegate)));
-    }
+    let callee = load_callee(state, &address, needs_account)?;
 
     record_call_access(
         evm,
-        state,
         &address,
+        &callee,
         Int::ZERO,
         &[(args_offset, args_size), (ret_offset, ret_size)],
     );
-    let access_cost: i64 = if state.is_cold_acc(&address) {
-        evm.spec().cold_account()
-    } else {
-        100
-    };
-    evm.warm_acc(&address);
-    evm.gas_charge(access_cost)?;
-
-    if let Some(delegate) = delegate {
-        let access_cost: i64 = if evm.is_cold_acc(&*state, &delegate) {
-            evm.spec().cold_account()
-        } else {
-            100
-        };
-        evm.warm_acc(&delegate);
-        evm.gas_charge(access_cost)?;
-    };
+    charge_callee_access(evm, &address, &callee)?;
 
     evm.mem_expand_max(&[(args_offset, args_size), (ret_offset, ret_size)])?;
 
@@ -431,6 +419,7 @@ pub fn delegatecall<S: State>(
         data: data.into(),
     };
 
+    evm.callee_code = callee.code;
     Err(EvmYield::Call(
         inner_call,
         CallMode::Delegate(ret_offset, ret_size),
@@ -502,48 +491,18 @@ pub fn staticcall<S: State>(
     let address: Acc = address.to();
     let is_precompile = is_precompile(&address);
 
-    let needs_account = address != Acc::ZERO && !is_precompile;
-    if needs_account && !state.has_acc(&address) {
-        return Err(EvmYield::Fetch(Fetch::Account(address)));
-    };
-    // The account's code does not change before the access is charged below.
-    let delegate = state.auth(&address);
-    if let Some(delegate) = delegate
-        && !state.has_acc(&delegate)
-    {
-        return Err(EvmYield::Fetch(Fetch::Account(delegate)));
-    }
+    // Unlike the other calls, a static call to address zero loads its account.
+    let callee = load_callee(state, &address, !is_precompile)?;
 
     record_call_access(
         evm,
-        state,
         &address,
+        &callee,
         Int::ZERO,
         &[(args_offset, args_size), (ret_offset, ret_size)],
     );
     // EIP-2929: warm/cold address access (applies to precompiles too)
-    let access_cost: i64 = if state.is_cold_acc(&address) {
-        evm.spec().cold_account()
-    } else {
-        100
-    };
-    evm.warm_acc(&address);
-    evm.gas_charge(access_cost)?;
-
-    if let Some(delegate) = delegate {
-        let access_cost: i64 = if evm.is_cold_acc(&*state, &delegate) {
-            evm.spec().cold_account()
-        } else {
-            100
-        };
-        evm.warm_acc(&delegate);
-        evm.gas_charge(access_cost)?;
-    };
-
-    // Fetch before mem_expand_max so expansion/charge survive reset
-    if !is_precompile && !state.has_acc(&address) {
-        return Err(EvmYield::Fetch(Fetch::Account(address)));
-    };
+    charge_callee_access(evm, &address, &callee)?;
 
     evm.mem_expand_max(&[(args_offset, args_size), (ret_offset, ret_size)])?;
 
@@ -562,6 +521,7 @@ pub fn staticcall<S: State>(
         data: data.into(),
     };
 
+    evm.callee_code = callee.code;
     Err(EvmYield::Call(call, CallMode::Static(ret_offset, ret_size)))
 }
 

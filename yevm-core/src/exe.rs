@@ -846,6 +846,7 @@ impl Executor {
             self.call.clone(),
             mode,
             None,
+            None,
             tx.chain_id.to(),
             effective_gas_price,
             tx.blob_versioned_hashes.clone(),
@@ -1171,6 +1172,7 @@ impl Executor {
                         state.emit(Event::Call(call.clone(), mode));
                     }
                     let new_account = std::mem::take(&mut this.evm.new_account_charged);
+                    let callee_code = this.evm.callee_code.take();
                     this.evm.apply(state);
                     let call_to_is_precompile =
                         call.to.map(|to| is_precompile(&to)).unwrap_or_default();
@@ -1383,6 +1385,7 @@ impl Executor {
                         frame_head.clone(),
                         call,
                         mode,
+                        callee_code,
                         Some(&parent),
                         tx.chain_id.to(),
                         self.effective_gas_price,
@@ -1689,13 +1692,16 @@ fn drop_top(callstack: &mut Vec<CallFrame>) {
     callstack.truncate(callstack.len().saturating_sub(1));
 }
 
-/// Pushes the frame of `call` onto `callstack`.
+/// Pushes the frame of `call` onto `callstack`. `callee_code` is the code the frame runs, with
+/// its hash, if the instruction that made the call loaded it (resolving an EIP-7702 delegation
+/// and warming the delegate); otherwise it is looked up here.
 #[allow(clippy::too_many_arguments)]
 async fn prepare(
     callstack: &mut Vec<CallFrame>,
     head: Arc<Head>,
     mut call: Call,
     mode: CallMode,
+    callee_code: Option<(Code, Int)>,
     ctx: Option<&Context>,
     chain_id: Int,
     gas_price: Int,
@@ -1704,8 +1710,14 @@ async fn prepare(
     chain: &impl Chain,
 ) -> Result<()> {
     let is_create = matches!(mode, CallMode::Create(_) | CallMode::Create2(_));
+    // A trace records the frame's code as read here, so it is read again.
+    let callee_code = callee_code.filter(|_| !is_create && !state.records_trace());
+    // The instruction already resolved the delegation, if any.
+    let callee_code_loaded = callee_code.is_some();
     // The code hash, when the code is deployed code, keys its cached jump table.
-    let (code, code_hash): (Code, Option<Int>) = if is_create {
+    let (code, code_hash): (Code, Option<Int>) = if let Some((code, hash)) = callee_code {
+        (code, Some(hash))
+    } else if is_create {
         (std::mem::take(&mut call.data).into(), None)
     } else {
         let call_to = call.to.expect("checked non-create call");
@@ -1725,7 +1737,9 @@ async fn prepare(
     // access for an address already loaded for execution (see revm-context JournalInner).
     // A call runs the account's code, so the designator is read from it without looking the
     // account up again; a creation runs init code, so its account is asked.
-    let delegate = if is_create {
+    let delegate = if callee_code_loaded {
+        None
+    } else if is_create {
         call.to.and_then(|to| state.auth(&to))
     } else {
         code.delegation()

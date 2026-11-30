@@ -19,7 +19,7 @@ use yevm_core::{
     call::{Block, Head},
     chain::Chain,
     evm::JumpTable,
-    state::{Account, Code, State},
+    state::{Account, CallTarget, Code, State},
     trace::Event,
 };
 use yevm_misc::buf::Buf;
@@ -429,6 +429,14 @@ impl State for DbState<'_, '_> {
         }
         self.ensure_account(acc);
         self.cache.frame_code(acc)
+    }
+
+    fn call_target(&mut self, acc: &Acc) -> Option<CallTarget> {
+        if let Some(target) = self.cache.call_target(acc) {
+            return Some(target);
+        }
+        self.ensure_account(acc);
+        self.cache.call_target(acc)
     }
 
     fn jump_table(&mut self, hash: &Int, code: &[u8]) -> Arc<JumpTable> {

@@ -7,7 +7,7 @@ use crate::{
     chain::Fetched,
     evm::JumpTable,
     misc::is_precompile,
-    state::{Account, Code, State},
+    state::{Account, CallTarget, Code, State},
     trace::{Event, Target, Trace, filter},
 };
 use futures::channel::mpsc;
@@ -1175,6 +1175,16 @@ impl State for Cache {
             return self.code(acc);
         }
         self.accounts.get(acc).map(|e| e.account.code.clone())
+    }
+
+    fn call_target(&mut self, acc: &Acc) -> Option<CallTarget> {
+        let account = &self.accounts.get(acc)?.account;
+        Some(CallTarget {
+            // Precompiles are warm from the start of every transaction (EIP-2929).
+            cold: !is_precompile(acc) && !self.warm_accs.contains(acc),
+            empty: account.is_empty(),
+            code: account.code.clone(),
+        })
     }
 
     fn jump_table(&mut self, hash: &Int, code: &[u8]) -> Arc<JumpTable> {
