@@ -612,7 +612,7 @@ impl Evm {
             let cost = (new_words * new_words / 512 + 3 * new_words)
                 - (old_words * old_words / 512 + 3 * old_words);
             self.gas_charge(cost)?;
-            self.memory.resize(end, 0);
+            grow_zeroed(&mut self.memory, end);
         }
         Ok(())
     }
@@ -635,7 +635,7 @@ impl Evm {
             let cost = (new_words * new_words / 512 + 3 * new_words)
                 - (old_words * old_words / 512 + 3 * old_words);
             self.gas_charge(cost)?;
-            self.memory.resize(max_end, 0);
+            grow_zeroed(&mut self.memory, max_end);
         }
         Ok(())
     }
@@ -857,7 +857,7 @@ impl Evm {
                 if end > len {
                     let (old, new) = ((len / 32) as i64, (end / 32) as i64);
                     charge!((new * new / 512 + 3 * new) - (old * old / 512 + 3 * old));
-                    memory.resize(end, 0);
+                    grow_zeroed(memory, end);
                 }
             }};
         }
@@ -1059,10 +1059,17 @@ impl Evm {
                     if let Ok(offset) = usize::try_from(offset)
                         && offset < data.len()
                     {
-                        // A whole word copies with a constant length, in one load, instead
-                        // of calling memcpy for a variable one.
-                        if let Some(word) = data.get(offset..offset + 32) {
-                            bytes.copy_from_slice(word);
+                        // A whole word is one unaligned load. (A copy from a subslice is not:
+                        // the compiler merges it with the tail's copy into a memcpy call.)
+                        if offset + 32 <= data.len() {
+                            // SAFETY: `offset + 32 <= data.len()`, so the 32 bytes read are in
+                            // `data`; `[u8; 32]` has no alignment or validity requirement.
+                            bytes = unsafe {
+                                data.as_ptr()
+                                    .add(offset)
+                                    .cast::<[u8; 32]>()
+                                    .read_unaligned()
+                            };
                         } else {
                             let len = data.len() - offset;
                             bytes[..len].copy_from_slice(&data[offset..]);
@@ -1636,6 +1643,30 @@ fn smod(a: U256, b: U256) -> U256 {
         result
     }
 }
+
+/// Grows `memory` with zeros up to `end`, past its length. Growth of up to [`GROW_INLINE`] bytes,
+/// the common case of an instruction touching the next words, writes a constant length into
+/// reserved capacity, which compiles to a few vector stores instead of a call to `memset`.
+#[inline(always)]
+fn grow_zeroed(memory: &mut Vec<u8>, end: usize) {
+    let len = memory.len();
+    debug_assert!(end > len);
+    if end - len <= GROW_INLINE {
+        memory.reserve(GROW_INLINE);
+        // SAFETY: `reserve` leaves room for `GROW_INLINE` bytes past `len`, so the write stays in
+        // the allocation, and it initializes every byte up to `end <= len + GROW_INLINE` before
+        // `set_len` exposes them.
+        unsafe {
+            memory.as_mut_ptr().add(len).write_bytes(0, GROW_INLINE);
+            memory.set_len(end);
+        }
+    } else {
+        memory.resize(end, 0);
+    }
+}
+
+/// See [`grow_zeroed`].
+const GROW_INLINE: usize = 256;
 
 /// Copies `size` bytes of `source` at `offset` to `memory` at `dest` (which covers them), with
 /// zeros past the end of `source`.
