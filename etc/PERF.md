@@ -56,6 +56,15 @@ across runs.
 - **Ranges:** a ratio belongs to its range. A node prunes the history needed to replay old
   blocks, so `maxperf` moved from 26513000..26513099 to 26523500..26523599 midway; the same
   build measured 1.10–1.12 on the second range.
+- **Profile ratio:** for changes below the timing noise, `maxperf` compares engines by their
+  cycles samples in one profiled run (execution only, the KZG setup left out), over 20 blocks
+  and six passes. This ratio moves by about ±0.008 between runs of the same build.
+- **Correctness:** every run checks that both engines produce the same receipts and the same
+  post-state (changed accounts, changed slots, destroyed accounts) in every block.
+- **Stale builds:** copying a tree to the bench machine with its timestamps preserved can leave
+  cargo believing a binary is up to date when it is not. Some early `maxperf` comparisons that
+  switched back to an older tree measured the wrong build; the commits in the table were
+  measured after the fix (copies get fresh timestamps).
 
 ---
 
@@ -165,7 +174,8 @@ Each row gives the yevm/evm2 median after the change. Rows down to ea134dd were 
 | 448b4c9 | Deployed code hashed once (reth's bytecode is seeded with yevm's hash) | profile: keccak at parity |
 | 3214ee6 | CALLDATALOAD of a whole word copies a constant length | 1.08–1.09× |
 
-The exec-block change (104bcb7, fastest pass) is a measurement change only.
+The exec-block changes (104bcb7, fastest pass; 04bfad4, post-state comparison) are
+measurement changes only.
 
 ### What paid off
 
@@ -188,9 +198,15 @@ The exec-block change (104bcb7, fastest pass) is a measurement change only.
   for commit and for the per-transaction reset) passed every test, but was no faster and was
   reverted. Hot contracts (tokens, pools) are touched by most transactions, so their storage
   maps grow over the block, and resetting each slot's original value and warmth and scanning
-  for changed slots then costs more per transaction than the reloads saved. It would pay off
-  with per-slot epochs and per-transaction lists of changed slots, which is a redesign of the
-  journal.
+  for changed slots then costs more per transaction than the reloads saved.
+- **The same, with epochs.** A second version did the redesign: each slot and account entry
+  carries the epoch of the transaction that last touched it, and each account keeps the list
+  of slots the current transaction touched, so neither the reset nor commit scans a contract's
+  whole storage. It passed every test and matched evm2's post-state in every block, and cut
+  loads through reth's cache by 55% for accounts and 25% for slots. It was still no faster
+  (profile ratio 1.074 and 1.083 against 1.081 and 1.065 without it): a load that hits reth's
+  in-memory cache is cheap, and the epoch checks and larger maps cost about as much. It was not
+  committed.
 - **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
   delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
   noise. They were kept since they do strictly less work.
@@ -344,10 +360,7 @@ than the last 20%. `maxperf` took the first one; its own remaining options follo
 At 1.07–1.09×, each remaining step is structural, would take days, and risks correctness. Taken
 together they would bring yevm to about parity, not clearly ahead.
 
-- **A journal kept across a block's transactions.**
-  - Gain: about 1.5–3%, the part of the per-transaction reloads that repeat within a block.
-  - Cost: per-slot epochs and per-transaction lists of changed slots, so that neither the reset
-    nor commit scans a hot contract's whole storage (see "What did not").
+- ~~A journal kept across a block's transactions.~~ Tried twice, no gain (see "What did not").
 - **Call frames that do not move.**
   - Gain: about 1–2%.
   - Cost: a redesigned executor loop, with frames built in place on the callstack and fewer
