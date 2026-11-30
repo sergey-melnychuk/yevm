@@ -61,6 +61,12 @@ across runs.
   and 1.098; four alternating rounds put the change ahead in three, by 0.7% on average. It was
   kept because a hit does strictly less work and an entry keyed by the full hash cannot be
   wrong, not because the benchmark resolved it.
+- **Throttled sampling:** under load, perf's sampling interrupts took long enough that the
+  kernel lowered `kernel.perf_event_max_sample_rate` step by step to 1,000 per second (it logs
+  "perf: interrupt took too long"). Profiles then held about 2,000 samples per engine instead of
+  about 24,000, and identical binaries varied by 3–4%. That window included 82f6e1d's rounds.
+  Check the sysctl, or the kernel log, before trusting a profile ratio; setting
+  `kernel.perf_cpu_time_max_percent=0` stops the lowering.
 - **Baselines from the same window:** a profile of the old build kept from an earlier session
   is not a baseline. The block cache looked even against a HEAD profile taken on the idle
   machine and was 2% slower against HEAD recorded alternately with it. Each variant is now
@@ -192,6 +198,7 @@ Each row gives the yevm/evm2 median after the change. Rows down to ea134dd were 
 | f841373 | Call frames built on the call stack and dropped in place, not moved | profile: 1.075 → 1.057 |
 | 4d073b8 | A frame's EIP-7702 delegation read from the code it loaded, not looked up again | profile: 1.055 → 1.050 (5 rounds each); 1.07× |
 | 82f6e1d | Recent jump tables in a 256-slot direct-mapped array in front of the map | profile: 1.079 → 1.072 (4 rounds each) |
+| 830b9f8 | One lookup for the account a call instruction calls; its code handed to the new frame | 1.048 → 1.044 (exec time, 3 rounds each) |
 
 The exec-block changes (104bcb7, fastest pass; 04bfad4, post-state comparison) are
 measurement changes only.
@@ -263,6 +270,17 @@ measurement changes only.
   jump-table lookup by code hash (about a quarter), `Arc` reference counts, moving and matching
   call results, and many lines of 1–3 samples. A synchronous executor would keep all of them, so
   it was not built. The lookup was made cheaper instead (82f6e1d).
+- **Fewer account lookups per call (830b9f8).** Counting showed yevm asking its journal about
+  four times as many account questions as evm2 (see "Account lookups per operation"), most on
+  the call path. `State::call_target` now answers warmth, emptiness and code in one lookup, and
+  the call instruction hands the code to the new frame. Over the 20 profiled blocks the call
+  path's lookups fell from about 279,000 to about 101,000 and every block matched, but time
+  against evm2 moved only from 1.048 to 1.044 (100 blocks, three alternating timing rounds
+  each), within noise. These are lookups of an account the same instruction has just touched,
+  so they hit the cache: about 10 ns or less each, not the 25–45 ns the prediction assumed. It
+  was kept because it does strictly less work and shortens the call instructions. The rest of
+  the planned state redesign (warmth and original values kept in the account entry, about
+  80,000 lookups) would be worth 0.1–0.3% at that cost, and was not done.
 - **Copies, moves and lookups:** removing double copies, moving instead of cloning, one
   delegation lookup per CALL and a constant-length CALLDATALOAD were each worth less than the
   noise. They were kept since they do strictly less work.
@@ -305,6 +323,37 @@ which says nothing about steady-state speed.
 
 No area has a hotspot left: the gap is spread over dozens of places worth 0.1–0.5% each, below
 what the benchmark resolves.
+
+### Account lookups per operation
+
+Counted at e22cbc6 with temporary counters on every `State` method and adapter map, over one
+pass of the 20 profiled blocks (4,838 transactions, 40,098 call frames: 16,807 CALL, 15,283
+STATICCALL, 7,965 DELEGATECALL). Each call below is one probe of the journal's account map or
+of a warmth set.
+
+| Call | Count | Per frame |
+|------|------:|----------:|
+| `has_acc` | 85,872 | 2.1 |
+| `warm_acc` (warmth set) | 58,353 | 1.5 |
+| `is_cold_acc` (warmth set) | 47,916 | 1.2 |
+| `auth` (delegation) | 43,620 | 1.1 |
+| `frame_code` | 40,833 | 1.0 |
+| `balance`, `code_size`, `set_value`, `inc_nonce`, `acc` | 73,893 | — |
+| Adapter's `originals` map (insert on load, remove at commit) | 47,340 | — |
+| **Total** | **~398,000** | |
+
+evm2 does the same work in roughly 90,000, read from its code rather than counted: one
+`load_account` per call answers warmth, balance, code with its jump table, hash and emptiness,
+and the loaded code goes straight into the new frame; original values live in the account entry.
+Storage is even, two lookups per SLOAD or SSTORE in both.
+
+The 310,000 extra lookups at 25–45 ns each come to 8–14 ms of about 370 ms per pass, 2–4% of
+yevm's time; 1.5–3% allowing for the estimate on evm2's side. Most of them (about 6.9 per frame
+against evm2's 1–2) are on the call path: `has_acc`, `is_cold_acc`, `auth` and `warm_acc` in the
+instruction and executor, then `frame_code` in `prepare`.
+
+830b9f8 removed most of the call path's lookups; the gain was about 0.4%, not 1.5–3%, because
+these lookups hit the cache (see "What did not").
 
 ### By the instruction that took the sample
 
@@ -439,10 +488,10 @@ At 1.07–1.09×, each remaining step is structural, would take days, and risks 
 together they would bring yevm to about parity, not clearly ahead.
 
 - ~~A journal kept across a block's transactions.~~ Tried twice, no gain (see "What did not").
-- **Call frames that do not move.**
-  - Gain: about 1–2%.
-  - Cost: a redesigned executor loop, with frames built in place on the callstack and fewer
-    lookups per CALL (one account load that answers warmth, delegation, code and balance).
+- **Call frames that do not move.** Frames are built in place (f841373), and a CALL loads its
+  target once (830b9f8); together worth about 2%.
+- ~~An account entry that carries warmth and original values.~~ Counted, then measured on the
+  call path: hot lookups are too cheap for it to pay (see "What did not").
 - **Jump tables kept with the code.**
   - Gain: about 0.5%, the per-frame lookup by code hash.
   - Cost: `Code` would carry its analysis, as evm2's bytecode does, and every code path that
