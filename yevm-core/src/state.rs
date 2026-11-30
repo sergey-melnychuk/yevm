@@ -34,6 +34,17 @@ impl Code {
     pub fn to_vec(&self) -> Vec<u8> {
         self.0.to_vec()
     }
+
+    /// The account an EIP-7702 delegation designator (`0xef0100 ++ address`) delegates to, or
+    /// `None` if this is not one (or delegates to the zero address, which clears delegation).
+    pub fn delegation(&self) -> Option<Acc> {
+        if self.len() == 23 && self.starts_with(&[0xEF, 0x01, 0x00]) {
+            let acc = Acc::from(&self[3..]);
+            if acc.is_zero() { None } else { Some(acc) }
+        } else {
+            None
+        }
+    }
 }
 
 impl Deref for Code {

@@ -889,14 +889,7 @@ impl State for Cache {
     }
 
     fn auth(&self, acc: &Acc) -> Option<Acc> {
-        let entry = self.accounts.get(acc)?;
-        let (code, _) = &entry.account.code;
-        if code.len() == 23 && code.starts_with(&[0xEF, 0x01, 0x00]) {
-            let acc = Acc::from(&code[3..]);
-            if acc.is_zero() { None } else { Some(acc) }
-        } else {
-            None
-        }
+        self.accounts.get(acc)?.account.code.0.delegation()
     }
 
     fn log(&mut self, acc: &Acc, data: Buf, topics: Vec<Int>) {

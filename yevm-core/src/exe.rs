@@ -1723,7 +1723,14 @@ async fn prepare(
     // Revm's `load_account_delegated` marks both the delegated account and the implementation
     // address warm when resolving code for a frame; mirror that so *CALL does not charge cold
     // access for an address already loaded for execution (see revm-context JournalInner).
-    let (code, code_hash) = if let Some(delegate) = call.to.and_then(|to| state.auth(&to)) {
+    // A call runs the account's code, so the designator is read from it without looking the
+    // account up again; a creation runs init code, so its account is asked.
+    let delegate = if is_create {
+        call.to.and_then(|to| state.auth(&to))
+    } else {
+        code.delegation()
+    };
+    let (code, code_hash) = if let Some(delegate) = delegate {
         if let Some((code, hash)) = state.frame_code(&delegate) {
             state.warm_acc(&delegate);
             (code, Some(hash))
