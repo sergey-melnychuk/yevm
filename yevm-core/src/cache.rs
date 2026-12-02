@@ -1,4 +1,4 @@
-use foldhash::{HashMap, HashMapExt, HashSet};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use std::sync::Arc;
 
@@ -336,8 +336,9 @@ impl Cache {
     /// Forgets all state and journal entries, like [`Self::purge`], but keeps the allocated
     /// capacity and the settings (sender, filter, chain id, journal mode) for reuse.
     ///
-    /// A map that one large transaction grew is shrunk back, since clearing a map touches its
-    /// whole capacity (and so would every later, smaller transaction).
+    /// A map that held little for its capacity (one large transaction grew it, and the last
+    /// one was small) is cut back to [`KEEP_CAPACITY`], where the next small transaction finds
+    /// its entries in the processor's cache.
     pub fn clear(&mut self) {
         for entry in self.accounts.values_mut() {
             recycle(&mut self.spare_storage, &mut entry.storage);
@@ -459,12 +460,7 @@ impl Cache {
     /// Loads a storage slot fetched from the chain, keeping its warmth if it was loaded before,
     /// and returns it.
     pub fn insert_slot(&mut self, acc: &Acc, key: &Int, val: Int) -> Slot {
-        let entry = entry(
-            &mut self.accounts,
-            &mut self.spare_storage,
-            *acc,
-            Account::default,
-        );
+        let entry = entry(&mut self.accounts, *acc, Account::default);
         let warm = match entry.storage.get(key) {
             Some(slot) => slot.warm,
             None => preloaded_warm(&self.warm_keys, acc, key),
@@ -474,7 +470,7 @@ impl Cache {
             current: val,
             warm,
         };
-        entry.storage.insert(*key, slot);
+        pooled(&mut entry.storage, &mut self.spare_storage).insert(*key, slot);
         slot
     }
 
@@ -507,7 +503,14 @@ impl Cache {
         key: &Int,
         load: Option<impl FnOnce() -> Int>,
     ) -> Option<(Int, bool)> {
-        let (slot, _) = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
+        let (slot, _) = slot(
+            &mut self.accounts,
+            &mut self.spare_storage,
+            &self.warm_keys,
+            acc,
+            key,
+            load,
+        )?;
         let (current, cold) = (slot.current, !std::mem::replace(&mut slot.warm, true));
         self.trace(|| {
             Event::Get(Target::Store {
@@ -547,7 +550,14 @@ impl Cache {
         load: Option<impl FnOnce() -> Int>,
         mut accept: impl FnMut(Int, Int, bool) -> bool,
     ) -> Option<bool> {
-        let (slot, changed) = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
+        let (slot, changed) = slot(
+            &mut self.accounts,
+            &mut self.spare_storage,
+            &self.warm_keys,
+            acc,
+            key,
+            load,
+        )?;
         let (current, original, cold) = (slot.current, slot.original, !slot.warm);
         if !accept(current, original, cold) {
             self.trace(|| {
@@ -598,7 +608,14 @@ impl Cache {
         key: &Int,
         load: Option<impl FnOnce() -> Int>,
     ) -> Option<(Int, Int, bool)> {
-        let (slot, _) = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
+        let (slot, _) = slot(
+            &mut self.accounts,
+            &mut self.spare_storage,
+            &self.warm_keys,
+            acc,
+            key,
+            load,
+        )?;
         let (current, original, cold) = (slot.current, slot.original, !slot.warm);
         self.trace(|| {
             Event::Get(Target::Store {
@@ -614,7 +631,7 @@ impl Cache {
     /// account `load` returns.
     pub fn inc_nonce_or_load(&mut self, acc: &Acc, by: Int, load: impl FnOnce() -> Account) -> Int {
         let (old, new) = {
-            let entry = entry(&mut self.accounts, &mut self.spare_storage, *acc, load);
+            let entry = entry(&mut self.accounts, *acc, load);
             let old = entry.account.nonce;
             let f = lift(|[a, b]| a + b);
             let new = f([old, by]);
@@ -645,7 +662,7 @@ impl Cache {
         load: impl FnOnce() -> Account,
     ) -> Int {
         let prev = {
-            let entry = entry(&mut self.accounts, &mut self.spare_storage, *acc, load);
+            let entry = entry(&mut self.accounts, *acc, load);
             let prev = entry.account.value;
             entry.account.value = value;
             entry.changed = true;
@@ -675,7 +692,7 @@ impl Cache {
         load: impl FnOnce() -> Account,
     ) -> Int {
         let (prev_code, prev) = {
-            let entry = entry(&mut self.accounts, &mut self.spare_storage, *acc, load);
+            let entry = entry(&mut self.accounts, *acc, load);
             entry.changed = true;
             std::mem::replace(&mut entry.account.code, (code, hash))
         };
@@ -715,51 +732,83 @@ impl Cache {
 /// Bound on [`Cache`]'s pool of spare storage maps.
 const SPARE_STORAGE: usize = 256;
 
-/// Returns `acc`'s entry, creating it with the account `load` returns and a storage map from
-/// `spare` if needed.
-fn entry<'a>(
-    accounts: &'a mut HashMap<Acc, AccountEntry>,
-    spare: &mut Vec<HashMap<Int, Slot>>,
+/// Returns `acc`'s entry, creating it with the account `load` returns if needed.
+fn entry(
+    accounts: &mut HashMap<Acc, AccountEntry>,
     acc: Acc,
     load: impl FnOnce() -> Account,
-) -> &'a mut AccountEntry {
+) -> &mut AccountEntry {
     accounts.entry(acc).or_insert_with(|| AccountEntry {
         account: load(),
-        storage: spare.pop().unwrap_or_default(),
+        storage: HashMap::new(),
         fresh: false,
         changed: false,
     })
 }
 
-/// Capacity above which [`Cache::clear`] shrinks a map instead of clearing it in place, and
-/// [`recycle`] drops a storage map instead of keeping it.
-const KEEP_CAPACITY: usize = 1 << 10;
+/// The capacity [`Cache::clear`] cuts a map back to when what it held filled little of it, and
+/// the most a storage map that [`recycle`] keeps has.
+///
+/// A hash map's entries lie where their keys hash, all over its table, so the handful that a
+/// transaction looks up in a table grown by an earlier, larger transaction are hardly ever in
+/// the processor's cache: every first read of an account or a slot then waits for memory. A
+/// table of this capacity (32 buckets: 6 KiB of accounts, 3 KiB of slots) is small enough to
+/// stay there from one transaction to the next. A transaction that needs more grows its maps,
+/// which costs it a rehash per doubling.
+pub const KEEP_CAPACITY: usize = 28;
 
-/// Empties `map`, shrinking it if it outgrew [`KEEP_CAPACITY`].
+/// The capacity to cut a map back to once it is emptied, if it should be: one that held `len`
+/// entries in less than an eighth of its `capacity`, which is above [`KEEP_CAPACITY`]. A map
+/// that was fuller is as large as its use needs (a cache cleared once per block holds the
+/// block's accounts every time), and keeps its capacity.
+pub fn cut_back(len: usize, capacity: usize) -> Option<usize> {
+    (capacity > KEEP_CAPACITY && len <= capacity / 8).then_some(KEEP_CAPACITY.max(2 * len))
+}
+
+/// Empties `map`, cutting its capacity back if it was little used (see [`cut_back`]).
 fn reset_map<K, V>(map: &mut HashMap<K, V>) {
-    if map.capacity() > KEEP_CAPACITY {
-        *map = HashMap::new();
+    if let Some(capacity) = cut_back(map.len(), map.capacity()) {
+        *map = HashMap::with_capacity(capacity);
     } else if !map.is_empty() {
         map.clear();
     }
 }
 
-/// Empties `set`, shrinking it if it outgrew [`KEEP_CAPACITY`].
+/// Empties `set`, cutting its capacity back if it was little used (see [`cut_back`]).
 fn reset_set<T>(set: &mut HashSet<T>) {
-    if set.capacity() > KEEP_CAPACITY {
-        *set = HashSet::default();
+    if let Some(capacity) = cut_back(set.len(), set.capacity()) {
+        *set = HashSet::with_capacity(capacity);
     } else if !set.is_empty() {
         set.clear();
     }
 }
 
-/// Empties `storage` and keeps it in `spare` for reuse, unless the pool is full or the map is
-/// large (clearing it again for every reuse would cost more than growing a small one).
+/// Empties `storage` and keeps it in `spare` for reuse, unless it never held a slot, the pool
+/// is full, or the map outgrew [`KEEP_CAPACITY`].
 fn recycle(spare: &mut Vec<HashMap<Int, Slot>>, storage: &mut HashMap<Int, Slot>) {
-    if spare.len() < SPARE_STORAGE && storage.capacity() <= KEEP_CAPACITY / 4 {
+    let capacity = storage.capacity();
+    if capacity > 0 && capacity <= KEEP_CAPACITY && spare.len() < SPARE_STORAGE {
         storage.clear();
         spare.push(std::mem::take(storage));
     }
+}
+
+/// `storage`, about to get a slot: a map that never held one is first swapped for one that
+/// [`recycle`] kept, which saves allocating it.
+///
+/// An account gets a map from the pool with its first slot, not when it is loaded: most
+/// accounts a transaction loads touch no storage, and the few maps the others take are then
+/// the same ones from one transaction to the next, still in the processor's cache.
+fn pooled<'a>(
+    storage: &'a mut HashMap<Int, Slot>,
+    spare: &mut Vec<HashMap<Int, Slot>>,
+) -> &'a mut HashMap<Int, Slot> {
+    if storage.capacity() == 0
+        && let Some(kept) = spare.pop()
+    {
+        *storage = kept;
+    }
+    storage
 }
 
 /// Returns the slot of `key` in `acc`'s storage, with the account's [`AccountEntry::changed`]
@@ -768,6 +817,7 @@ fn recycle(spare: &mut Vec<HashMap<Int, Slot>>, storage: &mut HashMap<Int, Slot>
 /// slot of a fresh account (see [`AccountEntry::fresh`]) is zero, with or without `load`.
 fn slot<'a>(
     accounts: &'a mut HashMap<Acc, AccountEntry>,
+    spare: &mut Vec<HashMap<Int, Slot>>,
     warm_keys: &HashSet<(Acc, Int)>,
     acc: &Acc,
     key: &Int,
@@ -783,7 +833,7 @@ fn slot<'a>(
     if load.is_none() && !fresh {
         return Some((storage.get_mut(key)?, changed));
     }
-    let slot = storage.entry(*key).or_insert_with(|| {
+    let slot = pooled(storage, spare).entry(*key).or_insert_with(|| {
         let value = match load {
             Some(load) if !fresh => load(),
             _ => Int::ZERO,
@@ -822,14 +872,10 @@ impl State for Cache {
     }
 
     fn put(&mut self, acc: &Acc, key: &Int, val: Int) -> Option<Int> {
-        let entry = entry(
-            &mut self.accounts,
-            &mut self.spare_storage,
-            *acc,
-            Account::default,
-        );
+        let entry = entry(&mut self.accounts, *acc, Account::default);
         let warm_keys = &self.warm_keys;
-        let slot = entry.storage.entry(*key).or_insert_with(|| Slot {
+        let storage = pooled(&mut entry.storage, &mut self.spare_storage);
+        let slot = storage.entry(*key).or_insert_with(|| Slot {
             warm: preloaded_warm(warm_keys, acc, key),
             ..Slot::default()
         });
@@ -901,13 +947,7 @@ impl State for Cache {
     }
 
     fn merge(&mut self, acc: &Acc, chain: Account) {
-        entry(
-            &mut self.accounts,
-            &mut self.spare_storage,
-            *acc,
-            Account::default,
-        )
-        .account = chain;
+        entry(&mut self.accounts, *acc, Account::default).account = chain;
     }
 
     fn balance(&mut self, acc: &Acc) -> Option<Int> {
@@ -1018,12 +1058,11 @@ impl State for Cache {
             );
         }
         self.journal(|| Revert::Create(acc), || Event::Create(acc));
-        let storage = self.spare_storage.pop().unwrap_or_default();
         if let Some(mut old) = self.accounts.insert(
             acc,
             AccountEntry {
                 account: info,
-                storage,
+                storage: HashMap::new(),
                 fresh: true,
                 changed: true,
             },
@@ -1193,7 +1232,6 @@ impl State for Cache {
             // empty account rather than removing it, so follow-up reads see
             // the post-destruction state instead of refetching stale pre-tx
             // state from the chain backend.
-            let storage = self.spare_storage.pop().unwrap_or_default();
             let mut account = AccountEntry::default().account;
             if self.keep_destroyed_balance {
                 account.value = self
@@ -1204,7 +1242,7 @@ impl State for Cache {
             }
             let empty = AccountEntry {
                 account,
-                storage,
+                storage: HashMap::new(),
                 fresh: true,
                 changed: true,
             };
@@ -1252,14 +1290,10 @@ impl State for Cache {
     }
 
     fn put_warm(&mut self, acc: &Acc, key: &Int, val: Int) -> Option<Int> {
-        let entry = entry(
-            &mut self.accounts,
-            &mut self.spare_storage,
-            *acc,
-            Account::default,
-        );
+        let entry = entry(&mut self.accounts, *acc, Account::default);
         let warm_keys = &self.warm_keys;
-        let slot = entry.storage.entry(*key).or_insert_with(|| Slot {
+        let storage = pooled(&mut entry.storage, &mut self.spare_storage);
+        let slot = storage.entry(*key).or_insert_with(|| Slot {
             warm: preloaded_warm(warm_keys, acc, key),
             ..Slot::default()
         });
@@ -1727,6 +1761,54 @@ mod tests {
             Int::ZERO
         );
         assert_eq!(cache.balance(&target), Some(Int::from(5u32)));
+    }
+
+    /// A map is cut back once a transaction leaves it mostly empty, and keeps its capacity
+    /// while that is in use.
+    #[test]
+    fn maps_a_large_transaction_grew_are_cut_back_after_a_small_one() {
+        let account = |i: u32| {
+            let mut bytes = [0; 20];
+            bytes[16..].copy_from_slice(&i.to_be_bytes());
+            Acc::new(bytes)
+        };
+        let mut cache = Cache::new();
+        for i in 0..100 {
+            cache.merge(&account(i), Account::default());
+        }
+        let grown = cache.accounts.capacity();
+        assert!(grown >= 100);
+        cache.clear();
+        assert_eq!(cache.accounts.capacity(), grown);
+
+        cache.merge(&account(0), Account::default());
+        cache.clear();
+        assert!((KEEP_CAPACITY..grown).contains(&cache.accounts.capacity()));
+    }
+
+    /// A storage map comes from the pool with an account's first slot, and goes back there
+    /// unless it outgrew what is kept.
+    #[test]
+    fn storage_maps_are_pooled_once_they_held_a_slot() {
+        let reader = acc("0x00000000000000000000000000000000000000a1");
+        let writer = acc("0x00000000000000000000000000000000000000a2");
+        let mut cache = Cache::new();
+        cache.merge(&reader, Account::default());
+        cache.merge(&writer, Account::default());
+        cache.init(&writer, &Int::ONE, Int::ONE);
+        cache.clear();
+        assert_eq!(cache.spare_storage.len(), 1);
+
+        cache.merge(&reader, Account::default());
+        assert_eq!(cache.spare_storage.len(), 1);
+        cache.init(&reader, &Int::ONE, Int::ONE);
+        assert!(cache.spare_storage.is_empty());
+
+        for key in 0..=2 * KEEP_CAPACITY as u32 {
+            cache.init(&reader, &Int::from(key), Int::ONE);
+        }
+        cache.clear();
+        assert!(cache.spare_storage.is_empty());
     }
 
     #[test]

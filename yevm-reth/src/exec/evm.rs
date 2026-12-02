@@ -28,7 +28,7 @@ use reth_evm::{
 use reth_evm_ethereum::EthEvmEnv;
 use yevm_core::{
     Call, Int, Tx,
-    cache::Cache,
+    cache::{Cache, cut_back},
     exe::{CallResult, Executor},
     misc::is_precompile,
     state::{Account, State},
@@ -320,7 +320,12 @@ impl<'a> YevmEvm<'a> {
     ) -> Result<TxResult<BaseEvmTypes>, HandlerError> {
         let cache = &mut self.cache;
         cache.clear();
+        // Like the journal's maps: cut back after a transaction that used little of it.
+        let cut = cut_back(self.originals.len(), self.originals.capacity());
         self.originals.clear();
+        if let Some(capacity) = cut {
+            self.originals.shrink_to(capacity);
+        }
         if let Some(Sender {
             address,
             info,
@@ -517,7 +522,13 @@ impl<'a> YevmEvm<'a> {
             }
             let current = convert::account_info(account, original.as_ref());
             // Unchanged slots are only reads, which neither the overlay nor the block state keep.
+            let cut = cut_back(self.storage.slots.len(), self.storage.slots.capacity());
             self.storage.slots.clear();
+            if let Some(capacity) = cut {
+                // An account with many changed slots grew the map; the accounts after it are
+                // committed (and the map cleared and walked) at their own size.
+                self.storage.slots.shrink_to(capacity);
+            }
             if current.is_some() {
                 self.storage.slots.extend(
                     slots
