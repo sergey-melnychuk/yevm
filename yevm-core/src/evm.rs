@@ -1649,13 +1649,16 @@ impl Evm {
             }};
         }
         // Expands memory to cover `size` bytes at `offset` (checked by `memory_range`),
-        // charging like `Evm::mem_expand`.
+        // charging like `Evm::mem_expand`. Memory is whole words long, so a range that ends
+        // within it needs no word more: only one that does not has its end rounded up.
         macro_rules! expand {
             ($offset:expr, $size:expr) => {{
-                let end = ($offset + $size).div_ceil(32) * 32;
+                let end = $offset + $size;
                 let len = memory.len();
+                debug_assert!(len % 32 == 0);
                 if end > len {
                     cold_path();
+                    let end = end.div_ceil(32) * 32;
                     let (old, new) = ((len / 32) as i64, (end / 32) as i64);
                     charge!((new * new / 512 + 3 * new) - (old * old / 512 + 3 * old));
                     grow_zeroed(memory, end);
