@@ -1559,7 +1559,7 @@ impl Evm {
                 // SAFETY: callers write words the stack holds, or the one above the top once
                 // they checked that the stack is below its limit, within the capacity reserved
                 // above.
-                unsafe { top.sub($n).write(value) }
+                unsafe { store_word(top.sub($n), value) }
             }};
         }
         // Removes `n` words the stack holds, or adds the one written above the top.
@@ -1575,23 +1575,29 @@ impl Evm {
                 top = unsafe { top.add(1) }
             };
         }
-        // The limbs of the `n`th word from the top, each loaded on its own, for tests of a
-        // whole word (is it zero, are two equal). Such a test otherwise loads the word as one
-        // 256-bit value, and a load like that cannot be served by narrower stores still in the
-        // store buffer (a constant just pushed, a sum, a flag): it waits for them to reach the
-        // cache, at every conditional jump.
+        // The limbs of the `n`th word from the top, for tests of a whole word (is it zero, are
+        // two equal). Where words are not written whole (see `store_word`), each limb is
+        // loaded on its own: such a test otherwise loads the word as one 256-bit value, and a
+        // load like that cannot be served by narrower stores still in the store buffer (a
+        // constant just pushed, a sum, a flag): it waits for them to reach the cache, at
+        // every conditional jump.
         macro_rules! limbs {
             ($n:expr) => {{
-                // SAFETY: as for `at!`; a word is four 64-bit limbs, least significant first
-                // (`Uint` is `repr(transparent)` over them), and volatile reads are not merged.
-                unsafe {
-                    let limb = top.sub($n).cast::<u64>();
-                    [
-                        limb.read_volatile(),
-                        limb.add(1).read_volatile(),
-                        limb.add(2).read_volatile(),
-                        limb.add(3).read_volatile(),
-                    ]
+                if WHOLE_WORDS {
+                    at!($n).into_limbs()
+                } else {
+                    // SAFETY: as for `at!`; a word is four 64-bit limbs, least significant
+                    // first (`Uint` is `repr(transparent)` over them), and volatile reads are
+                    // not merged.
+                    unsafe {
+                        let limb = top.sub($n).cast::<u64>();
+                        [
+                            limb.read_volatile(),
+                            limb.add(1).read_volatile(),
+                            limb.add(2).read_volatile(),
+                            limb.add(3).read_volatile(),
+                        ]
+                    }
                 }
             }};
         }
@@ -3225,6 +3231,48 @@ fn push_value<const N: usize>(data: &[u8; N]) -> U256 {
     U256::from_limbs(limbs)
 }
 
+/// Whether [`store_word`] writes a word as one 32-byte store.
+const WHOLE_WORDS: bool = cfg!(all(target_arch = "x86_64", target_feature = "avx"));
+
+/// Writes a word of the stack as one 32-byte store where the target has such a store.
+///
+/// A load is served from the store buffer only by a single store that covers it. Sums and
+/// constants come out of general registers, and written from there limb by limb, a word that is
+/// then copied whole (DUP, SWAP, MSTORE, AND) has to wait until its four stores have reached the
+/// cache. Written whole, a word serves whatever reads it next, whole or by limbs.
+///
+/// The compiler would write a word it put together from two halves as two 16-byte stores,
+/// which serve a whole load no better. The empty assembly block hides where the vector came
+/// from (it emits no instruction and touches no memory), and so the store stays one.
+///
+/// # Safety
+///
+/// `slot` is valid for a write of a word.
+#[inline(always)]
+unsafe fn store_word(slot: *mut U256, value: U256) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
+    {
+        use core::arch::x86_64::{__m256i, _mm256_set_epi64x, _mm256_storeu_si256};
+        let [a, b, c, d] = value.into_limbs();
+        // SAFETY: the caller's; the store is unaligned, and a word is four limbs, least
+        // significant first. The assembly block is empty.
+        unsafe {
+            let mut word = _mm256_set_epi64x(d as i64, c as i64, b as i64, a as i64);
+            core::arch::asm!(
+                "/* {0} */",
+                inout(ymm_reg) word,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            _mm256_storeu_si256(slot.cast::<__m256i>(), word);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
+    // SAFETY: the caller's.
+    unsafe {
+        slot.write(value)
+    }
+}
+
 fn is_jump(op: u8) -> bool {
     op == 0x56 || op == 0x57
 }
@@ -3396,6 +3444,19 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn words_are_stored_whole_as_written() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        for _ in 0..1000 {
+            let random = rng.word();
+            let word = rng.pick(&[U256::ZERO, U256::ONE, U256::MAX, random]);
+            let mut slots = [U256::MAX, U256::ZERO, U256::MAX];
+            // SAFETY: the second slot is valid for a write.
+            unsafe { store_word(slots.as_mut_ptr().add(1), word) };
+            assert_eq!(slots, [U256::MAX, word, U256::MAX]);
         }
     }
 
