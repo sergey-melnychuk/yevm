@@ -126,21 +126,25 @@ pub struct Cache {
     undo: Vec<Revert>,
 }
 
-/// Jump tables in a direct-mapped array indexed by the low byte of the code hash: a call to code
+/// Jump tables in a direct-mapped array indexed by the low bits of the code hash: a call to code
 /// run recently finds its table with one comparison, without hashing the hash and probing
 /// [`Cache::jump_tables`]. Entries are keyed by the full hash, like the map, so a hit is always
-/// the right table; colliding hashes only miss.
+/// the right table; colliding hashes only miss. The array's length is a power of two.
 struct RecentTables(Box<[Option<RecentTable>]>);
 
 /// A code hash with its jump table.
 type RecentTable = (Int, Arc<JumpTable>);
 
 impl RecentTables {
+    /// The slots a cache starts with; [`Cache::recent_tables`] sets more.
     const SLOTS: usize = 256;
+    /// The most slots: the two bytes of the hash that index them tell this many apart.
+    const MOST: usize = 1 << 16;
 
     /// A code hash is a keccak hash, whose bytes are already uniformly distributed.
-    fn slot(hash: &Int) -> usize {
-        usize::from(hash.as_ref()[31]) % Self::SLOTS
+    fn slot(&self, hash: &Int) -> usize {
+        let hash = hash.as_ref();
+        usize::from(u16::from_be_bytes([hash[30], hash[31]])) & (self.0.len() - 1)
     }
 }
 
@@ -155,26 +159,52 @@ impl Cache {
         Self::default()
     }
 
-    /// The jump table of the code whose hash is `hash`, built with `analyse` the first time,
-    /// for states over a host that analyses code itself.
+    /// The jump table of the code whose hash is `hash`, for a frame about to run it: built with
+    /// `analyse` the first time (for states over a host that analyses code itself), and replaced
+    /// by one with the code's instruction sequences fused once the code has run enough to repay
+    /// that (see [`JumpTable::due`]).
     pub fn jump_table_with(
         &mut self,
         hash: &Int,
         analyse: impl FnOnce() -> JumpTable,
     ) -> Arc<JumpTable> {
-        let slot = &mut self.recent_tables.0[RecentTables::slot(hash)];
+        let index = self.recent_tables.slot(hash);
+        let slot = &mut self.recent_tables.0[index];
         if let Some((recent, table)) = slot
             && recent == hash
         {
+            if table.due() {
+                *table = Arc::new(table.fused());
+                self.jump_tables.insert(*hash, table.clone());
+            }
             return table.clone();
         }
-        let table = self
-            .jump_tables
-            .entry(*hash)
-            .or_insert_with(|| Arc::new(analyse()))
-            .clone();
+        let table = match self.jump_tables.get_mut(hash) {
+            Some(table) => {
+                if table.due() {
+                    *table = Arc::new(table.fused());
+                }
+                table.clone()
+            }
+            None => {
+                let table = Arc::new(analyse());
+                self.jump_tables.insert(*hash, table.clone());
+                table
+            }
+        };
         *slot = Some((*hash, table.clone()));
         table
+    }
+
+    /// Keeps the jump tables last looked up in `slots` slots (rounded up to a power of two)
+    /// in front of the map, instead of the 256 a cache starts with: for a host that runs many
+    /// contracts, where every lookup that misses a slot hashes the code hash and probes the
+    /// map.
+    pub fn recent_tables(&mut self, slots: usize) {
+        let slots = slots.clamp(1, RecentTables::MOST).next_power_of_two();
+        if slots != self.recent_tables.0.len() {
+            self.recent_tables = RecentTables(vec![None; slots].into_boxed_slice());
+        }
     }
 
     pub fn with_sender(sender: mpsc::Sender<Trace>, filter: u32) -> Self {
@@ -276,10 +306,14 @@ impl Cache {
     }
 
     /// Drops the jump tables and replaced code that [`Self::clear`] keeps once there are more
-    /// than `max` of either, for a cache reused for long.
+    /// than `max` of either, for a cache reused for long. Fused tables stay while they are no
+    /// more than half of `max`: their code has kept running, and fusing it again would cost.
     pub fn bound_code_caches(&mut self, max: usize) {
         if self.jump_tables.len() > max {
-            self.jump_tables.clear();
+            self.jump_tables.retain(|_, table| table.is_fused());
+            if self.jump_tables.len() > max / 2 {
+                self.jump_tables.clear();
+            }
         }
         if self.codes.len() > max {
             self.codes.clear();

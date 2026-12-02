@@ -1,4 +1,11 @@
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    hint::cold_path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use crate::call::Head;
 use crate::trace::{Event, Step};
@@ -86,6 +93,403 @@ enum Fast {
     /// two get their own arms, the opcode `match` then spans every byte, and its jump table needs
     /// no range check.
     Edge,
+}
+
+/// The fused instructions: sequences of instructions that [`Evm::fast_run`] executes as one, with
+/// one dispatch and one check of gas and stack for the whole sequence. Each entry is the opcode
+/// that stands for the sequence (undefined in the EVM), the instructions whose gas is known up
+/// front (up to and including the first memory access), and those after them.
+///
+/// Invokes `$callback` with the table, after any `$arg`s in brackets.
+macro_rules! fused_table {
+    ($callback:ident $(, $arg:tt)*) => {
+        $callback! {
+            [$($arg),*]
+            // Jumps to a destination in the code.
+            (0xA5, [PUSH2, JUMP], []),
+            (0xA6, [PUSH2, JUMPI], []),
+            (0xA7, [ISZERO, PUSH2, JUMPI], []),
+            (0xA8, [EQ, PUSH2, JUMPI], []),
+            (0xA9, [LT, PUSH2, JUMPI], []),
+            (0xAA, [GT, PUSH2, JUMPI], []),
+            (0xAB, [SLT, PUSH2, JUMPI], []),
+            (0xAC, [LT, ISZERO, PUSH2, JUMPI], []),
+            (0xAD, [GT, ISZERO, PUSH2, JUMPI], []),
+            (0xAE, [SLT, ISZERO, PUSH2, JUMPI], []),
+            (0xAF, [DUP1, PUSH4, EQ, PUSH2, JUMPI], []),
+            (0xB0, [DUP1, PUSH4, GT, PUSH2, JUMPI], []),
+            (0xB1, [DUP1, ISZERO, PUSH2, JUMPI], []),
+            (0xB2, [DUP2, EQ, PUSH2, JUMPI], []),
+            (0xB3, [DUP2, LT, PUSH2, JUMPI], []),
+            (0xB4, [DUP2, LT, ISZERO, PUSH2, JUMPI], []),
+            (0xB5, [PUSH2, PUSH2, JUMP], []),
+            (0xB6, [PUSH2, DUP2, PUSH2, JUMP], []),
+            (0xB7, [SWAP2, SWAP1, PUSH2, JUMP], []),
+            // Jumps to a destination on the stack: returns from internal functions.
+            (0xB8, [SWAP1, JUMP], []),
+            (0xB9, [POP, JUMP], []),
+            (0xBA, [POP, POP, JUMP], []),
+            (0xBB, [POP, POP, POP, JUMP], []),
+            (0xBC, [SWAP1, POP, JUMP], []),
+            (0xBD, [SWAP2, POP, POP, JUMP], []),
+            (0xBE, [SWAP2, SWAP1, POP, JUMP], []),
+            (0xBF, [SWAP3, SWAP2, POP, POP, JUMP], []),
+            (0xC0, [SWAP4, SWAP3, POP, POP, POP, JUMP], []),
+            // Stack moves.
+            (0xC1, [POP, POP], []),
+            (0xC2, [POP, POP, POP], []),
+            (0xC3, [POP, POP, POP, POP], []),
+            (0xC4, [POP, PUSH1], []),
+            (0xC5, [SWAP1, POP], []),
+            (0xC6, [SWAP2, POP], []),
+            (0xC7, [SWAP3, POP], []),
+            (0xC8, [SWAP2, POP, POP], []),
+            (0xC9, [SWAP1, DUP2], []),
+            (0xCA, [SWAP1, PUSH2], []),
+            (0xCB, [SWAP2, SWAP1], []),
+            (0xCC, [SWAP4, SWAP3], []),
+            (0xCD, [DUP1, DUP3], []),
+            (0xCE, [DUP3, DUP3], []),
+            (0xCF, [PUSH1, PUSH1], []),
+            (0xD0, [PUSH1, DUP1], []),
+            (0xD1, [PUSH1, DUP2], []),
+            (0xD2, [PUSH1, DUP3], []),
+            (0xD3, [PUSH1, SWAP1], []),
+            (0xD4, [PUSH1, SWAP1, DUP2], []),
+            (0xD5, [PUSH2, PUSH2], []),
+            (0xD6, [PUSH2, DUP2], []),
+            (0xD7, [PUSH2, DUP3], []),
+            (0xD8, [PUSH2, SWAP1], []),
+            // Arithmetic on a constant or a copied word.
+            (0xD9, [PUSH1, ADD], []),
+            (0xDA, [PUSH1, AND], []),
+            (0xDB, [PUSH1, SHL], []),
+            (0xDC, [PUSH1, SHR], []),
+            (0xDD, [PUSH1, DUP2, ADD], []),
+            (0xDE, [PUSH1, DUP3, ADD], []),
+            (0xDF, [PUSH1, PUSH1, PUSH1, SHL, SUB], []),
+            (0xE0, [PUSH1, PUSH1, PUSH1, SHL, SUB, AND], []),
+            (0xE1, [PUSH4, AND], []),
+            (0xE2, [PUSH20, AND], []),
+            (0xE3, [DUP2, ADD], []),
+            (0xE4, [DUP3, ADD], []),
+            (0xE5, [DUP4, ADD], []),
+            (0xE9, [DUP5, ADD], []),
+            (0xEA, [DUP6, ADD], []),
+            (0xEB, [DUP2, LT], []),
+            (0xEC, [DUP2, AND], []),
+            (0xED, [SWAP2, ADD], []),
+            (0xEE, [ISZERO, ISZERO], []),
+            // Memory: the instructions after the access charge their own gas.
+            (0xEF, [PUSH1, MLOAD], []),
+            (0x21, [PUSH2, MLOAD], []),
+            (0x22, [PUSH1, MSTORE], []),
+            (0x23, [PUSH1, MSTORE], [PUSH1]),
+            (0x24, [DUP2, MSTORE], []),
+            (0x25, [DUP2, MSTORE], [PUSH1, ADD]),
+            (0x26, [MSTORE], [PUSH1]),
+            (0x27, [MSTORE], [PUSH1, ADD]),
+        }
+    };
+}
+
+/// Fused instructions, see [`fused_table`].
+///
+/// [`fuse`] writes a fused opcode over the first opcode of each sequence in the copy of the code
+/// the fast path reads, and leaves the other bytes as they are. Execution that enters the
+/// sequence at a later instruction (a jump to a `JUMPDEST` inside it, or the generic path having
+/// run its first instruction) finds the plain instructions there, or a shorter sequence.
+mod fused {
+    /// The opcodes of the instructions that can be fused.
+    pub(super) mod ops {
+        pub const ADD: u8 = 0x01;
+        pub const SUB: u8 = 0x03;
+        pub const LT: u8 = 0x10;
+        pub const GT: u8 = 0x11;
+        pub const SLT: u8 = 0x12;
+        pub const EQ: u8 = 0x14;
+        pub const ISZERO: u8 = 0x15;
+        pub const AND: u8 = 0x16;
+        pub const SHL: u8 = 0x1B;
+        pub const SHR: u8 = 0x1C;
+        pub const POP: u8 = 0x50;
+        pub const MLOAD: u8 = 0x51;
+        pub const MSTORE: u8 = 0x52;
+        pub const JUMP: u8 = 0x56;
+        pub const JUMPI: u8 = 0x57;
+        pub const PUSH1: u8 = 0x60;
+        pub const PUSH2: u8 = 0x61;
+        pub const PUSH4: u8 = 0x63;
+        pub const PUSH20: u8 = 0x73;
+        pub const PUSH32: u8 = 0x7F;
+        pub const DUP1: u8 = 0x80;
+        pub const DUP2: u8 = 0x81;
+        pub const DUP3: u8 = 0x82;
+        pub const DUP4: u8 = 0x83;
+        pub const DUP5: u8 = 0x84;
+        pub const DUP6: u8 = 0x85;
+        pub const DUP16: u8 = 0x8F;
+        pub const SWAP1: u8 = 0x90;
+        pub const SWAP2: u8 = 0x91;
+        pub const SWAP3: u8 = 0x92;
+        pub const SWAP4: u8 = 0x93;
+        pub const SWAP16: u8 = 0x9F;
+    }
+    use ops::*;
+
+    const INVALID: u8 = 0xFE;
+
+    /// What a fused instruction needs before it runs, see [`req`].
+    pub(super) struct Req {
+        /// The static gas of the instructions whose gas is charged up front.
+        pub gas: i64,
+        /// The words the stack must hold.
+        pub operands: usize,
+        /// The words the stack grows by at its deepest point.
+        pub room: usize,
+        /// The number of instructions, and of those charged up front.
+        pub count: u64,
+        pub counted: u64,
+    }
+
+    /// The bytes an instruction takes: its opcode and PUSH data.
+    const fn size(op: u8) -> usize {
+        if op >= PUSH1 && op <= PUSH32 {
+            (op - PUSH1) as usize + 2
+        } else {
+            1
+        }
+    }
+
+    /// The static gas of an instruction that can be fused.
+    pub(super) const fn static_gas(op: u8) -> i64 {
+        effect(op).2
+    }
+
+    /// The words an instruction needs on the stack, the change of the stack's height, and the
+    /// static gas, as [`Evm::fast_run`] has them for the plain instruction.
+    const fn effect(op: u8) -> (isize, isize, i64) {
+        match op {
+            PUSH1..=PUSH32 => (0, 1, 3),
+            DUP1..=DUP16 => ((op - DUP1) as isize + 1, 1, 3),
+            SWAP1..=SWAP16 => ((op - SWAP1) as isize + 2, 0, 3),
+            POP => (1, -1, 2),
+            ADD | SUB | LT | GT | SLT | EQ | AND | SHL | SHR => (2, -1, 3),
+            ISZERO | MLOAD => (1, 0, 3),
+            MSTORE => (2, -2, 3),
+            JUMP => (1, -1, 8),
+            JUMPI => (2, -2, 10),
+            _ => panic!("instruction cannot be fused"),
+        }
+    }
+
+    /// The requirements of the sequence `first` then `rest`: `first` holds the instructions
+    /// whose gas is charged up front, so only its last may access memory (and add a cost known
+    /// only then); a jump ends the sequence.
+    pub(super) const fn req(first: &[u8], rest: &[u8]) -> Req {
+        let (mut gas, mut operands, mut room, mut height) = (0, 0, 0, 0isize);
+        let total = first.len() + rest.len();
+        let mut i = 0;
+        while i < total {
+            let op = if i < first.len() {
+                first[i]
+            } else {
+                rest[i - first.len()]
+            };
+            assert!(
+                !matches!(op, MLOAD | MSTORE) || i + 1 >= first.len(),
+                "gas is known up front only up to the first memory access"
+            );
+            assert!(
+                !matches!(op, JUMP | JUMPI) || i + 1 == total,
+                "a jump ends the sequence"
+            );
+            let (needs, change, cost) = effect(op);
+            if i < first.len() {
+                gas += cost;
+            }
+            if needs - height > operands {
+                operands = needs - height;
+            }
+            // Instructions that add a word check the stack limit before they push.
+            if change == 1 && height + 1 > room {
+                room = height + 1;
+            }
+            height += change;
+            i += 1;
+        }
+        assert!(!first.is_empty() && total >= 2);
+        Req {
+            gas,
+            operands: operands as usize,
+            room: room as usize,
+            count: total as u64,
+            counted: first.len() as u64,
+        }
+    }
+
+    macro_rules! patterns {
+        ([] $(($code:literal, [$($first:ident),*], [$($rest:ident),*])),* $(,)?) => {
+            /// Each fused opcode with the opcodes of its sequence.
+            pub(super) const PATTERNS: &[(u8, &[u8])] = &[
+                $(($code, &[$($first,)* $($rest,)*])),*
+            ];
+        };
+    }
+    fused_table!(patterns);
+
+    const NONE: u8 = u8::MAX;
+
+    /// The indices in [`PATTERNS`] ordered by first opcode, then second, then longest first, so
+    /// that the sequences sharing their first two opcodes are together and the longest match
+    /// is found first.
+    const ORDER: [u8; PATTERNS.len()] = {
+        const fn before(a: &[u8], b: &[u8]) -> bool {
+            if a[0] != b[0] {
+                a[0] < b[0]
+            } else if a[1] != b[1] {
+                a[1] < b[1]
+            } else {
+                a.len() > b.len()
+            }
+        }
+        assert!(PATTERNS.len() < NONE as usize);
+        let mut order = [0u8; PATTERNS.len()];
+        let mut i = 0;
+        while i < order.len() {
+            order[i] = i as u8;
+            i += 1;
+        }
+        // Insertion sort.
+        let mut i = 1;
+        while i < order.len() {
+            let mut j = i;
+            while j > 0
+                && before(
+                    PATTERNS[order[j] as usize].1,
+                    PATTERNS[order[j - 1] as usize].1,
+                )
+            {
+                let swap = order[j];
+                order[j] = order[j - 1];
+                order[j - 1] = swap;
+                j -= 1;
+            }
+            i += 1;
+        }
+        order
+    };
+
+    /// More than the number of opcodes that start a sequence.
+    const ROWS: usize = 32;
+
+    /// For an opcode that starts a sequence, its row in [`SECOND`]; `NONE` for the others, which
+    /// [`fuse`] then passes with one lookup.
+    const FIRST: [u8; 256] = INDEX.0;
+
+    /// For a first opcode's row and a second opcode, where in [`ORDER`] the sequences starting
+    /// with the two are, and how many.
+    const SECOND: [[(u8, u8); 256]; ROWS] = INDEX.1;
+
+    const INDEX: ([u8; 256], [[(u8, u8); 256]; ROWS]) = {
+        let mut first = [NONE; 256];
+        let mut second = [[(0u8, 0u8); 256]; ROWS];
+        let mut rows = 0;
+        let mut at = 0;
+        while at < ORDER.len() {
+            let pattern = PATTERNS[ORDER[at] as usize].1;
+            if first[pattern[0] as usize] == NONE {
+                assert!(rows < ROWS, "too many opcodes start a sequence");
+                first[pattern[0] as usize] = rows as u8;
+                rows += 1;
+            }
+            let entry = &mut second[first[pattern[0] as usize] as usize][pattern[1] as usize];
+            if entry.1 == 0 {
+                entry.0 = at as u8;
+            }
+            entry.1 += 1;
+            at += 1;
+        }
+        (first, second)
+    };
+
+    /// Whether each byte is a fused opcode.
+    const FUSED: [bool; 256] = {
+        let mut fused = [false; 256];
+        let mut index = 0;
+        while index < PATTERNS.len() {
+            let (code, pattern) = PATTERNS[index];
+            assert!(!fused[code as usize], "a fused opcode is used twice");
+            fused[code as usize] = true;
+            // `Evm::fast_run` reads a fused instruction's bytes without bound checks, which the
+            // padding after the code covers.
+            let (mut length, mut i) = (0, 0);
+            while i < pattern.len() {
+                length += size(pattern[i]);
+                i += 1;
+            }
+            assert!(length <= super::JumpTable::PADDING);
+            index += 1;
+        }
+        fused
+    };
+
+    /// [`size`] of each opcode, for [`fuse`]: a lookup instead of a branch in its loop.
+    const SIZE: [u8; 256] = {
+        let mut sizes = [0u8; 256];
+        let mut op = 0;
+        while op < 256 {
+            sizes[op] = size(op as u8) as u8;
+            op += 1;
+        }
+        sizes
+    };
+
+    /// Whether fused code may have `op` in place of another opcode: a fused opcode, or the
+    /// `INVALID` written over an undefined one.
+    pub(super) fn replaces(op: u8) -> bool {
+        FUSED[usize::from(op)] || op == INVALID
+    }
+
+    /// Whether `code` holds the instructions of `pattern` at `pc`.
+    fn matches(code: &[u8], mut pc: usize, pattern: &[u8]) -> bool {
+        for &op in pattern {
+            if code.get(pc) != Some(&op) {
+                return false;
+            }
+            pc += size(op);
+        }
+        true
+    }
+
+    /// Fuses the instruction sequences of `code`, whose first `len` bytes are the contract's
+    /// code and the rest zero padding (STOP, which no sequence holds, so a match lies within
+    /// the code). An undefined opcode of the code that is a fused opcode becomes `INVALID`,
+    /// which the fast path leaves to the generic path like the original.
+    pub(super) fn fuse(code: &mut [u8], len: usize) {
+        let mut pc = 0;
+        while pc < len {
+            let op = code[pc];
+            let next = pc + usize::from(SIZE[usize::from(op)]);
+            if FUSED[usize::from(op)] {
+                code[pc] = INVALID;
+            }
+            let row = FIRST[usize::from(op)];
+            if row != NONE {
+                // Past the end of the padding only for a caller that passed less of it.
+                let second = code.get(next).copied().unwrap_or(0);
+                let (start, count) = SECOND[usize::from(row)][usize::from(second)];
+                for &index in &ORDER[usize::from(start)..usize::from(start) + usize::from(count)] {
+                    let (fused, pattern) = PATTERNS[usize::from(index)];
+                    if matches(code, next, &pattern[1..]) {
+                        code[pc] = fused;
+                        break;
+                    }
+                }
+            }
+            pc = next;
+        }
+    }
 }
 
 pub enum StepResult {
@@ -689,6 +1093,17 @@ impl Evm {
         ret
     }
 
+    /// The opcode at `pc`, or `None` past the end of the code. Taken from the jump table's copy
+    /// of the code where that has it: the fast path has been reading the copy, so it is in the
+    /// processor's cache when the code itself often is not, and the instruction that ends a
+    /// run of the fast path (a call, a return) is read here every time.
+    fn opcode(&self) -> Option<u8> {
+        self.jumpdests
+            .as_ref()
+            .and_then(|table| table.original(&self.code, self.pc))
+            .or_else(|| self.code.get(self.pc).copied())
+    }
+
     /// Executes instructions until one needs the executor (a call, a return, a revert, a halt or
     /// a fetch) or `limit` instructions ran, and returns its result (`StepResult::Ok` when the
     /// limit was reached) with the number of instructions executed.
@@ -702,22 +1117,45 @@ impl Evm {
         // The executor charges some costs (a transaction's intrinsic gas) through the pending
         // effects; settle them, since the fast path reads the gas and stack directly.
         self.apply(state);
-        // Step and trace events need the generic path for every instruction.
-        let fast = !state.records_trace();
+        // Step and trace events need the generic path for every instruction. (A loop of its
+        // own: a flag checked in the loop below would be checked before every instruction.)
+        if state.records_trace() {
+            return self.run_traced(ctx, call, state, limit);
+        }
         let mut steps = 0;
         loop {
-            if fast {
-                let fast = if limit == u64::MAX {
-                    self.fast_run::<false, _>(ctx, call, state, limit, &mut steps)
-                } else {
-                    self.fast_run::<true, _>(ctx, call, state, limit, &mut steps)
-                };
-                match fast {
-                    Fast::Halt(reason) => return Ok((StepResult::Halt(reason), steps)),
-                    Fast::Limit => return Ok((StepResult::Ok, steps)),
-                    Fast::Generic | Fast::Edge => {}
-                }
+            let fast = if limit == u64::MAX {
+                self.fast_run::<false, _>(ctx, call, state, limit, &mut steps)
+            } else {
+                self.fast_run::<true, _>(ctx, call, state, limit, &mut steps)
+            };
+            match fast {
+                Fast::Halt(reason) => return Ok((StepResult::Halt(reason), steps)),
+                Fast::Limit => return Ok((StepResult::Ok, steps)),
+                Fast::Generic | Fast::Edge => {}
             }
+            if steps >= limit {
+                return Ok((StepResult::Ok, steps));
+            }
+            steps += 1;
+            match self.step(ctx, call, state)? {
+                StepResult::Ok => {}
+                result => return Ok((result, steps)),
+            }
+        }
+    }
+
+    /// [`Self::run`] on the generic path only, for a state that records a trace.
+    #[inline(never)]
+    fn run_traced(
+        &mut self,
+        ctx: &Context,
+        call: &Call,
+        state: &mut impl State,
+        limit: u64,
+    ) -> Result<(StepResult, u64)> {
+        let mut steps = 0;
+        loop {
             if steps >= limit {
                 return Ok((StepResult::Ok, steps));
             }
@@ -738,9 +1176,17 @@ impl Evm {
     /// exactly. With `COUNT`, counts executed instructions in `steps`, up to `limit`; without
     /// it (no step limit) counts nothing.
     ///
-    /// The stack is used through a raw pointer, with its length and capacity in locals (the
-    /// capacity capped at the stack limit, so that a push checks one bound), and the remaining
-    /// gas in a local; both are written back on exit.
+    /// Two things make it execute fewer instructions than the code holds, with the same result:
+    /// a jump executes the `JUMPDEST` it lands on, and with a fused jump table (code that has
+    /// run enough, see [`JumpTable::due`]) the sequences in [`fused_table`] run as one
+    /// instruction each.
+    ///
+    /// The loop keeps three values in registers: a pointer to the instruction, a pointer past
+    /// the top of the stack (whose capacity is the stack limit, so that a push checks one
+    /// bound), and the gas left. They are written back on exit. Nothing in the loop may borrow
+    /// them (a closure that does, passed to a function that is not inlined, puts the value in
+    /// memory for every instruction), and what the loop calls sits in arms marked cold, so that
+    /// the compiler saves and restores them there and not in the instructions that run most.
     ///
     /// Returns [`Fast::Generic`] at the first instruction it does not execute, with `pc` at it.
     #[inline(always)]
@@ -755,31 +1201,45 @@ impl Evm {
         // Disjoint field borrows: the loop below never calls methods on `self`.
         let code: &[u8] = &self.code;
         let mut remaining = self.gas.limit - self.gas.spent;
-        let mut pc = self.pc;
         let stack = &mut self.stack;
-        let mut sp = stack.len();
         // Room for the whole stack up front (pooled stacks already have it), so a push checks
         // only the stack limit and the stack never moves.
         if stack.capacity() < Self::STACK_SIZE_LIMIT {
-            stack.reserve_exact(Self::STACK_SIZE_LIMIT - sp);
+            stack.reserve_exact(Self::STACK_SIZE_LIMIT - stack.len());
         }
+        // The stack as its first word and the word after its top: the loop keeps `top` in a
+        // register and reaches the words it works on at fixed distances from it.
         let base = stack.as_mut_ptr();
+        // SAFETY: the stack's length is within its capacity.
+        let mut top = unsafe { base.add(stack.len()) };
         let memory = &mut self.memory;
         // The jump table, analysed here unless the executor set it (code nearly always jumps).
         let table: &JumpTable = self
             .jumpdests
             .get_or_insert_with(|| Arc::new(JumpTable::new(code)));
         let jumpdests: &[u8] = &table.bits;
-        // The code with zero bytes after it. The table is the analysis of this code (shared only
-        // by frames running code with the same hash), so `padded` starts with `code`.
+        // The code with zero bytes after it, and its sequences fused if the table is. The table
+        // is the analysis of this code (shared only by frames running code with the same hash),
+        // so `padded` is as long as `code` and its padding, and differs from it only in fused
+        // opcodes.
         let padded: &[u8] = &table.padded;
-        debug_assert!(padded.len() == code.len() + JumpTable::PADDING && padded.starts_with(code));
-        // In the loop `pc` stays at most 32 past the end of the code (a PUSH32 at its last byte),
-        // so that it, and the PUSH data after it, index within `padded`. A frame never enters
-        // past the end (the generic path stops there), but this keeps it a local invariant.
+        debug_assert!(padded.len() == code.len() + JumpTable::PADDING);
+        // Whether the fused opcodes in `padded` are fused instructions; in code that is not
+        // fused, such a byte is an undefined instruction of the contract.
+        let is_fused = table.fused;
+        // The jumps taken, which decide when code that is not fused will be.
+        let mut landed = 0u32;
+        // In the loop the instruction pointer `ip` stays at most 32 past the end of the code (a
+        // PUSH32 at its last byte, or a fused instruction that starts at the last byte and is as
+        // long), so that it, and the PUSH data after it, point within `padded`. A frame never
+        // enters past the end (the generic path stops there), but this keeps it a local
+        // invariant.
         if self.pc > code.len() || padded.len() != code.len() + JumpTable::PADDING {
             return Fast::Generic;
         }
+        let start = padded.as_ptr();
+        // SAFETY: `self.pc <= code.len() < padded.len()`, checked above.
+        let mut ip = unsafe { start.add(self.pc) };
         let refund = &mut self.gas.refund;
         let head: &Head = &self.head;
         let spec = head.spec;
@@ -794,6 +1254,7 @@ impl Evm {
             ($gas:expr) => {{
                 let gas: i64 = $gas;
                 if remaining < gas {
+                    cold_path();
                     break Fast::Halt(HaltReason::OutOfGas);
                 }
                 remaining -= gas;
@@ -801,57 +1262,116 @@ impl Evm {
         }
         macro_rules! operands {
             ($n:expr) => {{
-                if sp < $n {
+                if depth!() < $n {
+                    cold_path();
                     break Fast::Halt(HaltReason::StackUnderflow);
                 }
-                sp
             }};
         }
-        // The word at `index` (below `sp`), and writing one (at or below `sp`, below the limit).
+        // The number of words on the stack.
+        macro_rules! depth {
+            () => {
+                // SAFETY: `top` points into the stack's allocation (or one past it), at or
+                // after `base`.
+                unsafe { top.offset_from(base) as usize }
+            };
+        }
+        // The `n`th word from the top of the stack (1 is the top), and writing it. With 0, the
+        // word above the top: one just popped, or the place of the next push.
         macro_rules! at {
-            ($index:expr) => {
-                // SAFETY: callers index below `sp`, which is within the initialized words.
-                unsafe { *base.add($index) }
+            ($n:expr) => {
+                // SAFETY: callers read words the stack holds (`operands!` or `fused!` checked
+                // the depth), or one they just popped; all are initialized.
+                unsafe { *top.sub($n) }
             };
         }
         macro_rules! put {
-            ($index:expr, $value:expr) => {{
+            ($n:expr, $value:expr) => {{
                 let value: U256 = $value;
-                // SAFETY: callers write at most at `sp`, which is below the stack limit, within the
-                // capacity reserved above.
-                unsafe { base.add($index).write(value) }
+                // SAFETY: callers write words the stack holds, or the one above the top once
+                // they checked that the stack is below its limit, within the capacity reserved
+                // above.
+                unsafe { top.sub($n).write(value) }
+            }};
+        }
+        // Removes `n` words the stack holds, or adds the one written above the top.
+        macro_rules! drop {
+            ($n:expr) => {
+                // SAFETY: callers checked that the stack holds `n` words.
+                top = unsafe { top.sub($n) }
+            };
+        }
+        macro_rules! pushed {
+            () => {
+                // SAFETY: callers wrote the word at `top`, below the stack limit.
+                top = unsafe { top.add(1) }
+            };
+        }
+        // The limbs of the `n`th word from the top, each loaded on its own, for tests of a
+        // whole word (is it zero, are two equal). Such a test otherwise loads the word as one
+        // 256-bit value, and a load like that cannot be served by narrower stores still in the
+        // store buffer (a constant just pushed, a sum, a flag): it waits for them to reach the
+        // cache, at every conditional jump.
+        macro_rules! limbs {
+            ($n:expr) => {{
+                // SAFETY: as for `at!`; a word is four 64-bit limbs, least significant first
+                // (`Uint` is `repr(transparent)` over them), and volatile reads are not merged.
+                unsafe {
+                    let limb = top.sub($n).cast::<u64>();
+                    [
+                        limb.read_volatile(),
+                        limb.add(1).read_volatile(),
+                        limb.add(2).read_volatile(),
+                        limb.add(3).read_volatile(),
+                    ]
+                }
+            }};
+        }
+        // Whether the `n`th word from the top is zero.
+        macro_rules! zero {
+            ($n:expr) => {{
+                let [a, b, c, d] = limbs!($n);
+                (a | b | c | d) == 0
+            }};
+        }
+        // Whether two words, counted from the top, are equal.
+        macro_rules! equal {
+            ($x:expr, $y:expr) => {{
+                let ([a, b, c, d], [e, f, g, h]) = (limbs!($x), limbs!($y));
+                ((a ^ e) | (b ^ f) | (c ^ g) | (d ^ h)) == 0
             }};
         }
         // Replaces the top two words with `f(top, second)`.
         macro_rules! binary {
             ($gas:expr, |$a:ident, $b:ident| $result:expr) => {{
                 charge!($gas);
-                let len = operands!(2);
-                let $a = at!(len - 1);
-                let $b = at!(len - 2);
-                put!(len - 2, $result);
-                sp = len - 1;
-                pc += 1;
+                operands!(2);
+                let $a = at!(1);
+                let $b = at!(2);
+                put!(2, $result);
+                drop!(1);
+                skip!(1);
             }};
         }
         // Replaces the top word with `f(top)`.
         macro_rules! unary {
             ($gas:expr, |$x:ident| $result:expr) => {{
                 charge!($gas);
-                let len = operands!(1);
-                let $x = at!(len - 1);
-                put!(len - 1, $result);
-                pc += 1;
+                operands!(1);
+                let $x = at!(1);
+                put!(1, $result);
+                skip!(1);
             }};
         }
         macro_rules! push {
             ($value:expr) => {{
                 let value: U256 = $value;
-                if sp >= Self::STACK_SIZE_LIMIT {
+                if depth!() >= Self::STACK_SIZE_LIMIT {
+                    cold_path();
                     break Fast::Halt(HaltReason::StackOverflow);
                 }
-                put!(sp, value);
-                sp += 1;
+                put!(0, value);
+                pushed!();
             }};
         }
         // Expands memory to cover `size` bytes at `offset` (checked by `memory_range`),
@@ -861,30 +1381,80 @@ impl Evm {
                 let end = ($offset + $size).div_ceil(32) * 32;
                 let len = memory.len();
                 if end > len {
+                    cold_path();
                     let (old, new) = ((len / 32) as i64, (end / 32) as i64);
                     charge!((new * new / 512 + 3 * new) - (old * old / 512 + 3 * old));
                     grow_zeroed(memory, end);
                 }
             }};
         }
-        // Resolves a jump destination, or halts with the destination `BadJump` reports.
-        macro_rules! jump_target {
+        // Checks that `dst` is a `JUMPDEST`, or halts with the destination `BadJump` reports.
+        macro_rules! jumpdest {
             ($dst:expr) => {{
-                let dst = usize::try_from($dst).unwrap_or(usize::MAX);
+                let dst: usize = $dst;
                 if !jumpdests
                     .get(dst / 8)
                     .is_some_and(|bits| bits & (1 << (dst % 8)) != 0)
                 {
+                    cold_path();
                     break Fast::Halt(HaltReason::BadJump(dst));
                 }
                 dst
+            }};
+        }
+        // Continues at `pc`, and passing `n` bytes of code; the position in the code.
+        macro_rules! jump {
+            ($pc:expr) => {
+                // SAFETY: callers pass a `JUMPDEST`'s position or the one after it, at most
+                // `code.len()`.
+                ip = unsafe { start.add($pc) }
+            };
+        }
+        macro_rules! skip {
+            ($n:expr) => {
+                // SAFETY: an instruction (plain or fused) starts within the code and is at most
+                // 33 bytes long, so `ip` stays within `padded`, see above.
+                ip = unsafe { ip.add($n) }
+            };
+        }
+        macro_rules! pc {
+            () => {
+                // SAFETY: `ip` points into `padded`, which starts at `start`.
+                unsafe { ip.offset_from(start) as usize }
+            };
+        }
+        // Resolves a jump destination taken from the stack.
+        macro_rules! jump_target {
+            ($dst:expr) => {
+                jumpdest!(usize::try_from($dst).unwrap_or(usize::MAX))
+            };
+        }
+        // Jumps to the `JUMPDEST` at `dst` and executes it as well (1 gas, one step), gas and
+        // step budget allowing; otherwise the loop executes it, and halts or stops there.
+        macro_rules! land {
+            ($dst:expr) => {{
+                let dst: usize = $dst;
+                landed += 1;
+                if remaining >= 1 && !(COUNT && *steps >= limit) {
+                    remaining -= 1;
+                    if COUNT {
+                        *steps += 1;
+                    }
+                    jump!(dst + 1);
+                } else {
+                    cold_path();
+                    jump!(dst);
+                }
             }};
         }
         macro_rules! memory_range {
             ($offset:expr, $size:expr) => {{
                 match memory_offset($offset, $size) {
                     Some(offset) => offset,
-                    None => break Fast::Halt(HaltReason::OutOfMemory),
+                    None => {
+                        cold_path();
+                        break Fast::Halt(HaltReason::OutOfMemory);
+                    }
                 }
             }};
         }
@@ -893,36 +1463,39 @@ impl Evm {
             ($n:literal) => {{
                 charge!(3);
                 const N: usize = $n;
-                // SAFETY: the PUSH is at `pc < code.len()` (the bytes after the code are zero),
+                // SAFETY: the PUSH is within the code (the bytes after the code are zero),
                 // so its data ends at most 32 bytes past the code, within `padded`; past the end
                 // of the code it reads zeros, as the zero-padded immediate is defined.
-                let data = unsafe { &*padded.as_ptr().add(pc + 1).cast::<[u8; N]>() };
+                let data = unsafe { &*ip.add(1).cast::<[u8; N]>() };
                 push!(push_value::<N>(data));
-                pc += N + 1;
+                skip!(N + 1);
             }};
         }
         macro_rules! dup_n {
             ($n:literal) => {{
                 charge!(3);
-                let len = operands!($n);
-                push!(at!(len - $n));
-                pc += 1;
+                operands!($n);
+                push!(at!($n));
+                skip!(1);
             }};
         }
         macro_rules! swap_n {
             ($n:literal) => {{
                 charge!(3);
-                let len = operands!($n + 1);
-                // Through registers rather than `ptr::swap`'s temporary on the frame.
-                let (top, other) = (at!(len - 1), at!(len - 1 - $n));
-                put!(len - 1, other);
-                put!(len - 1 - $n, top);
-                pc += 1;
+                operands!($n + 1);
+                // Limb by limb: copied out whole, one of the words is kept in a temporary on the
+                // frame until it is written back.
+                let [a, b, c, d] = at!(1).into_limbs();
+                let [e, f, g, h] = at!(1 + $n).into_limbs();
+                put!(1, U256::from_limbs([e, f, g, h]));
+                put!(1 + $n, U256::from_limbs([a, b, c, d]));
+                skip!(1);
             }};
         }
         // Leaves the instruction at `pc` to the generic path (uncounted here).
         macro_rules! generic {
             () => {{
+                cold_path();
                 if COUNT {
                     *steps -= 1;
                 }
@@ -932,6 +1505,7 @@ impl Evm {
         // Like `generic!`, as `Fast::Edge`.
         macro_rules! edge {
             () => {{
+                cold_path();
                 if COUNT {
                     *steps -= 1;
                 }
@@ -943,7 +1517,7 @@ impl Evm {
             ($value:expr) => {{
                 charge!(2);
                 push!($value);
-                pc += 1;
+                skip!(1);
             }};
         }
         // The size of a memory range, or an out-of-memory halt.
@@ -951,21 +1525,261 @@ impl Evm {
             ($size:expr) => {{
                 match usize::try_from($size) {
                     Ok(size) if size <= Self::MEMORY_SIZE_LIMIT => size,
-                    _ => break Fast::Halt(HaltReason::OutOfMemory),
+                    _ => {
+                        cold_path();
+                        break Fast::Halt(HaltReason::OutOfMemory);
+                    }
                 }
             }};
         }
         let flag = |b: bool| U256::from(b as u8);
         // Signed order is unsigned order with the sign bit flipped.
-        let signed = |x: U256| x ^ (U256::ONE << 255);
+        let signed = |x: U256| {
+            let [a, b, c, d] = x.into_limbs();
+            U256::from_limbs([a, b, c, d ^ (1 << 63)])
+        };
+
+        // The fused instructions (see `fused_table`). `fused!` checks that the code is fused, and
+        // what the whole sequence needs; when a check fails, the instruction at `pc` runs alone
+        // on the generic path, so a failure is found where the plain instructions would find it
+        // (and an undefined opcode of code that is not fused halts as one). Then each
+        // instruction of the sequence runs as its arm above does, without its checks: `seq!`
+        // those charged up front, `rest!` the ones after a memory access, which charge their
+        // own gas.
+        macro_rules! fused {
+            ($req:expr) => {{
+                let req: &fused::Req = &$req;
+                let depth = depth!();
+                #[allow(unused_comparisons)]
+                if !is_fused
+                    || remaining < req.gas
+                    || depth < req.operands
+                    || depth + req.room > Self::STACK_SIZE_LIMIT
+                    || (COUNT && *steps + (req.count - 1) > limit)
+                {
+                    generic!();
+                }
+                remaining -= req.gas;
+                if COUNT {
+                    *steps += req.counted - 1;
+                }
+            }};
+        }
+        // The `$n` bytes `$at` after `ip`: PUSH data of the instruction there, or of a later
+        // one in the same fused instruction.
+        macro_rules! immediate {
+            ($at:expr, $n:literal) => {{
+                // SAFETY: only a fused instruction reads past a PUSH's own data (which
+                // `push_n!` shows is in `padded`). It runs in fused code only (`fused!` checks
+                // that), where it starts at an opcode `fuse` wrote, so within the code; and it is
+                // at most `JumpTable::PADDING` bytes long (`fused::FUSED` asserts it), so all of
+                // it is in `padded`.
+                unsafe { ip.add($at).cast::<[u8; $n]>().read_unaligned() }
+            }};
+        }
+        // A PUSH2's data `$at` bytes after `ip`, as a jump destination.
+        macro_rules! target {
+            ($at:expr) => {
+                usize::from(u16::from_be_bytes(immediate!($at, 2)))
+            };
+        }
+        // One instruction of a fused instruction, at `pc`.
+        macro_rules! micro {
+            (PUSH1) => { micro!(@push 1) };
+            (PUSH2) => { micro!(@push 2) };
+            (PUSH4) => { micro!(@push 4) };
+            (PUSH20) => { micro!(@push 20) };
+            (@push $n:literal) => {{
+                put!(0, push_value::<$n>(&immediate!(1, $n)));
+                pushed!();
+                skip!($n + 1);
+            }};
+            (DUP1) => { micro!(@dup 1) };
+            (DUP2) => { micro!(@dup 2) };
+            (DUP3) => { micro!(@dup 3) };
+            (DUP4) => { micro!(@dup 4) };
+            (DUP5) => { micro!(@dup 5) };
+            (DUP6) => { micro!(@dup 6) };
+            (@dup $n:literal) => {{
+                put!(0, at!($n));
+                pushed!();
+                skip!(1);
+            }};
+            (SWAP1) => { micro!(@swap 1) };
+            (SWAP2) => { micro!(@swap 2) };
+            (SWAP3) => { micro!(@swap 3) };
+            (SWAP4) => { micro!(@swap 4) };
+            (@swap $n:literal) => {{
+                // Limb by limb, as in `swap_n!`.
+                let [a, b, c, d] = at!(1).into_limbs();
+                let [e, f, g, h] = at!(1 + $n).into_limbs();
+                put!(1, U256::from_limbs([e, f, g, h]));
+                put!(1 + $n, U256::from_limbs([a, b, c, d]));
+                skip!(1);
+            }};
+            (POP) => {{
+                drop!(1);
+                skip!(1);
+            }};
+            (ADD) => { micro!(@binary |a, b| a.wrapping_add(b)) };
+            (SUB) => { micro!(@binary |a, b| difference(a, b)) };
+            (AND) => { micro!(@binary |a, b| a & b) };
+            (LT) => { micro!(@binary |a, b| flag(less(a, b))) };
+            (GT) => { micro!(@binary |a, b| flag(less(b, a))) };
+            (SLT) => { micro!(@binary |a, b| flag(less(signed(a), signed(b)))) };
+            (EQ) => {{
+                put!(2, flag(equal!(1, 2)));
+                drop!(1);
+                skip!(1);
+            }};
+            (SHL) => { micro!(@binary |shift, value| value << shift) };
+            (SHR) => { micro!(@binary |shift, value| value >> shift) };
+            (@binary |$a:ident, $b:ident| $result:expr) => {{
+                let ($a, $b) = (at!(1), at!(2));
+                put!(2, $result);
+                drop!(1);
+                skip!(1);
+            }};
+            (ISZERO) => {{
+                put!(1, flag(zero!(1)));
+                skip!(1);
+            }};
+            (MLOAD) => {{
+                let offset = memory_range!(at!(1), 32);
+                expand!(offset, 32);
+                let mut bytes = [0u8; 32];
+                bytes.copy_from_slice(&memory[offset..offset + 32]);
+                put!(1, U256::from_be_bytes(bytes));
+                skip!(1);
+            }};
+            (MSTORE) => {{
+                let offset = memory_range!(at!(1), 32);
+                expand!(offset, 32);
+                memory[offset..offset + 32].copy_from_slice(&at!(2).to_be_bytes::<32>());
+                drop!(2);
+                skip!(1);
+            }};
+            (JUMP) => {{
+                drop!(1);
+                land!(jump_target!(at!(0)));
+            }};
+        }
+        // The instructions of a fused instruction whose gas `fused!` charged. A jump to a
+        // PUSH2's data takes the destination from the code, and a comparison before a
+        // conditional jump decides it directly; neither goes through the stack.
+        macro_rules! seq {
+            () => {};
+            (PUSH2, JUMP) => {{
+                land!(jumpdest!(target!(1)));
+            }};
+            (PUSH2, JUMPI) => {{
+                drop!(1);
+                if zero!(0) {
+                    skip!(4);
+                } else {
+                    land!(jumpdest!(target!(1)));
+                }
+            }};
+            (ISZERO, PUSH2, JUMPI) => {{
+                drop!(1);
+                if zero!(0) {
+                    land!(jumpdest!(target!(2)));
+                } else {
+                    skip!(5);
+                }
+            }};
+            (EQ, PUSH2, JUMPI) => {{
+                let taken = equal!(1, 2);
+                drop!(2);
+                if taken {
+                    land!(jumpdest!(target!(2)));
+                } else {
+                    skip!(5);
+                }
+            }};
+            (LT, PUSH2, JUMPI) => { seq!(@compare 2, |a, b| less(a, b)) };
+            (GT, PUSH2, JUMPI) => { seq!(@compare 2, |a, b| less(b, a)) };
+            (SLT, PUSH2, JUMPI) => { seq!(@compare 2, |a, b| less(signed(a), signed(b))) };
+            (LT, ISZERO, PUSH2, JUMPI) => { seq!(@compare 3, |a, b| !less(a, b)) };
+            (GT, ISZERO, PUSH2, JUMPI) => { seq!(@compare 3, |a, b| !less(b, a)) };
+            (SLT, ISZERO, PUSH2, JUMPI) => {
+                seq!(@compare 3, |a, b| !less(signed(a), signed(b)))
+            };
+            // Compares the top two words and jumps to the PUSH2 data at `pc + $at` if `$taken`.
+            (@compare $at:literal, |$a:ident, $b:ident| $taken:expr) => {{
+                let ($a, $b) = (at!(1), at!(2));
+                drop!(2);
+                if $taken {
+                    land!(jumpdest!(target!($at)));
+                } else {
+                    skip!($at + 3);
+                }
+            }};
+            // A function selector compared with the top word, which stays on the stack.
+            (DUP1, PUSH4, EQ, PUSH2, JUMPI) => {{
+                let selector = u64::from(u32::from_be_bytes(immediate!(2, 4)));
+                let [low, a, b, c] = limbs!(1);
+                if low == selector && (a | b | c) == 0 {
+                    land!(jumpdest!(target!(8)));
+                } else {
+                    skip!(11);
+                }
+            }};
+            (DUP1, PUSH4, GT, PUSH2, JUMPI) => {{
+                let selector = u64::from(u32::from_be_bytes(immediate!(2, 4)));
+                let [low, a, b, c] = limbs!(1);
+                if selector > low && (a | b | c) == 0 {
+                    land!(jumpdest!(target!(8)));
+                } else {
+                    skip!(11);
+                }
+            }};
+            ($op:ident $(, $rest:ident)*) => {{
+                micro!($op);
+                seq!($($rest),*);
+            }};
+        }
+        // The instructions of a fused instruction after its memory access.
+        macro_rules! rest {
+            ($($op:ident),*) => {{
+                $(
+                    // Counted like an instruction of its own, also when its gas runs out.
+                    if COUNT {
+                        *steps += 1;
+                    }
+                    charge!(fused::static_gas(fused::ops::$op));
+                    micro!($op);
+                )*
+            }};
+        }
+        // Defines `fused_op!`, which expands to the body of the fused instruction whose opcode
+        // it is given: the checks, then the instructions of its sequence.
+        macro_rules! define_fused_op {
+            ([] $(($code:tt, [$($first:ident),*], [$($rest:ident),*])),* $(,)?) => {
+                macro_rules! fused_op {
+                    $(
+                        ($code) => {{
+                            const REQ: fused::Req = fused::req(
+                                &[$(fused::ops::$first),*],
+                                &[$(fused::ops::$rest),*],
+                            );
+                            fused!(REQ);
+                            seq!($($first),*);
+                            rest!($($rest),*);
+                        }};
+                    )*
+                }
+            };
+        }
+        fused_table!(define_fused_op);
 
         let result = loop {
             if COUNT && *steps >= limit {
                 break Fast::Limit;
             }
-            // SAFETY: `pc <= code.len() + 32 < padded.len()`, see above: past the end of the code
-            // the loop reads only zero (STOP) bytes, which leave it.
-            let op = unsafe { *padded.get_unchecked(pc) };
+            // SAFETY: `ip` is at most `code.len() + 32` bytes into `padded`, see above: past the
+            // end of the code the loop reads only zero (STOP) bytes, which leave it.
+            let op = unsafe { *ip };
             if COUNT {
                 *steps += 1;
             }
@@ -973,9 +1787,15 @@ impl Evm {
                 0x00 | 0xFF => edge!(),
                 0x01 => binary!(3, |a, b| a.wrapping_add(b)),
                 0x02 => binary!(5, |a, b| a.wrapping_mul(b)),
-                0x03 => binary!(3, |a, b| a.wrapping_sub(b)),
-                0x04 => binary!(5, |a, b| if b.is_zero() { U256::ZERO } else { a / b }),
-                0x06 => binary!(5, |a, b| if b.is_zero() { U256::ZERO } else { a % b }),
+                0x03 => binary!(3, |a, b| difference(a, b)),
+                0x04 => {
+                    cold_path();
+                    binary!(5, |a, b| if b.is_zero() { U256::ZERO } else { a / b });
+                }
+                0x06 => {
+                    cold_path();
+                    binary!(5, |a, b| if b.is_zero() { U256::ZERO } else { a % b });
+                }
                 0x0B => binary!(5, |b, x| {
                     if b >= U256::from(32u32) {
                         x
@@ -993,12 +1813,25 @@ impl Evm {
                         }
                     }
                 }),
-                0x10 => binary!(3, |a, b| flag(a < b)),
-                0x11 => binary!(3, |a, b| flag(a > b)),
-                0x12 => binary!(3, |a, b| flag(signed(a) < signed(b))),
-                0x13 => binary!(3, |a, b| flag(signed(a) > signed(b))),
-                0x14 => binary!(3, |a, b| flag(a == b)),
-                0x15 => unary!(3, |x| flag(x.is_zero())),
+                0x10 => binary!(3, |a, b| flag(less(a, b))),
+                0x11 => binary!(3, |a, b| flag(less(b, a))),
+                0x12 => binary!(3, |a, b| flag(less(signed(a), signed(b)))),
+                0x13 => binary!(3, |a, b| flag(less(signed(b), signed(a)))),
+                // EQ
+                0x14 => {
+                    charge!(3);
+                    operands!(2);
+                    put!(2, flag(equal!(1, 2)));
+                    drop!(1);
+                    skip!(1);
+                }
+                // ISZERO
+                0x15 => {
+                    charge!(3);
+                    operands!(1);
+                    put!(1, flag(zero!(1)));
+                    skip!(1);
+                }
                 0x16 => binary!(3, |a, b| a & b),
                 0x17 => binary!(3, |a, b| a | b),
                 0x18 => binary!(3, |a, b| a ^ b),
@@ -1013,9 +1846,10 @@ impl Evm {
                     .arithmetic_shr(shift.saturating_to::<usize>())),
                 // KECCAK256
                 0x20 => {
+                    cold_path();
                     charge!(30);
-                    let len = operands!(2);
-                    let (offset, size) = (at!(len - 1), at!(len - 2));
+                    operands!(2);
+                    let (offset, size) = (at!(1), at!(2));
                     let Some(size) = usize::try_from(size)
                         .ok()
                         .filter(|&size| size <= Self::MEMORY_SIZE_LIMIT)
@@ -1036,27 +1870,27 @@ impl Evm {
                         expand!(offset, size);
                         alloy_primitives::keccak256(&memory[offset..offset + size])
                     };
-                    put!(len - 2, U256::from_be_bytes(hash.0));
-                    sp = len - 1;
-                    pc += 1;
+                    put!(2, U256::from_be_bytes(hash.0));
+                    drop!(1);
+                    skip!(1);
                 }
                 // ADDRESS
                 0x30 => {
                     charge!(2);
                     push!(word(ctx.this.to()));
-                    pc += 1;
+                    skip!(1);
                 }
                 // CALLER
                 0x33 => {
                     charge!(2);
                     push!(word(call.by.to()));
-                    pc += 1;
+                    skip!(1);
                 }
                 // CALLVALUE
                 0x34 => {
                     charge!(2);
                     push!(word(call.eth));
-                    pc += 1;
+                    skip!(1);
                 }
                 // CALLDATALOAD, zero-padded past the end of the calldata
                 0x35 => unary!(3, |offset| {
@@ -1087,93 +1921,93 @@ impl Evm {
                 0x36 => {
                     charge!(2);
                     push!(U256::from(call.data.0.len()));
-                    pc += 1;
+                    skip!(1);
                 }
                 // POP
                 0x50 => {
                     charge!(2);
-                    let len = operands!(1);
-                    sp = len - 1;
-                    pc += 1;
+                    operands!(1);
+                    drop!(1);
+                    skip!(1);
                 }
                 // MLOAD
                 0x51 => {
                     charge!(3);
-                    let len = operands!(1);
-                    let offset = memory_range!(at!(len - 1), 32);
+                    operands!(1);
+                    let offset = memory_range!(at!(1), 32);
                     expand!(offset, 32);
                     let mut bytes = [0u8; 32];
                     bytes.copy_from_slice(&memory[offset..offset + 32]);
-                    put!(len - 1, U256::from_be_bytes(bytes));
-                    pc += 1;
+                    put!(1, U256::from_be_bytes(bytes));
+                    skip!(1);
                 }
                 // MSTORE
                 0x52 => {
                     charge!(3);
-                    let len = operands!(2);
-                    let offset = memory_range!(at!(len - 1), 32);
+                    operands!(2);
+                    let offset = memory_range!(at!(1), 32);
                     expand!(offset, 32);
-                    memory[offset..offset + 32].copy_from_slice(&at!(len - 2).to_be_bytes::<32>());
-                    sp = len - 2;
-                    pc += 1;
+                    memory[offset..offset + 32].copy_from_slice(&at!(2).to_be_bytes::<32>());
+                    drop!(2);
+                    skip!(1);
                 }
                 // MSTORE8
                 0x53 => {
                     charge!(3);
-                    let len = operands!(2);
-                    let offset = memory_range!(at!(len - 1), 1);
+                    operands!(2);
+                    let offset = memory_range!(at!(1), 1);
                     expand!(offset, 1);
-                    memory[offset] = at!(len - 2).byte(0);
-                    sp = len - 2;
-                    pc += 1;
+                    memory[offset] = at!(2).byte(0);
+                    drop!(2);
+                    skip!(1);
                 }
                 // JUMP
                 0x56 => {
                     charge!(8);
-                    let len = operands!(1);
-                    let dst = jump_target!(at!(len - 1));
-                    sp = len - 1;
-                    pc = dst;
+                    operands!(1);
+                    let dst = jump_target!(at!(1));
+                    drop!(1);
+                    land!(dst);
                 }
                 // JUMPI
                 0x57 => {
                     charge!(10);
-                    let len = operands!(2);
-                    if at!(len - 2).is_zero() {
-                        pc += 1;
+                    operands!(2);
+                    if zero!(2) {
+                        skip!(1);
                     } else {
-                        pc = jump_target!(at!(len - 1));
+                        land!(jump_target!(at!(1)));
                     }
-                    sp = len - 2;
+                    drop!(2);
                 }
                 // PC
                 0x58 => {
                     charge!(2);
-                    push!(U256::from(pc));
-                    pc += 1;
+                    push!(U256::from(pc!()));
+                    skip!(1);
                 }
                 // MSIZE
                 0x59 => {
                     charge!(2);
                     push!(U256::from(memory.len()));
-                    pc += 1;
+                    skip!(1);
                 }
                 // GAS
                 0x5A => {
                     charge!(2);
                     push!(U256::from(remaining.max(0) as u64));
-                    pc += 1;
+                    skip!(1);
                 }
                 // JUMPDEST
                 0x5B => {
                     charge!(1);
-                    pc += 1;
+                    skip!(1);
                 }
                 // PUSH0
                 0x5F => {
                     charge!(2);
                     push!(U256::ZERO);
-                    pc += 1;
+                    skip!(1);
                 }
                 // PUSH1..PUSH32, DUP1..DUP16 and SWAP1..SWAP16 get an arm per opcode, so that
                 // they share the match's jump table and their sizes are constants.
@@ -1241,33 +2075,41 @@ impl Evm {
                 0x9D => swap_n!(14),
                 0x9E => swap_n!(15),
                 0x9F => swap_n!(16),
-                0x05 => binary!(5, |a, b| sdiv(a, b)),
-                0x07 => binary!(5, |a, b| smod(a, b)),
+                0x05 => {
+                    cold_path();
+                    binary!(5, |a, b| sdiv(a, b));
+                }
+                0x07 => {
+                    cold_path();
+                    binary!(5, |a, b| smod(a, b));
+                }
                 // ADDMOD, MULMOD
                 0x08 | 0x09 => {
+                    cold_path();
                     charge!(8);
-                    let len = operands!(3);
-                    let (a, b, m) = (at!(len - 1), at!(len - 2), at!(len - 3));
+                    operands!(3);
+                    let (a, b, m) = (at!(1), at!(2), at!(3));
                     put!(
-                        len - 3,
+                        3,
                         if op == 0x08 {
                             a.add_mod(b, m)
                         } else {
                             ops::mulmod::mul_mod(a, b, m)
                         }
                     );
-                    sp = len - 2;
-                    pc += 1;
+                    drop!(2);
+                    skip!(1);
                 }
                 // EXP: 10 gas and 50 per byte of the exponent (EIP-160)
                 0x0A => {
-                    let len = operands!(2);
-                    let (a, b) = (at!(len - 1), at!(len - 2));
+                    cold_path();
+                    operands!(2);
+                    let (a, b) = (at!(1), at!(2));
                     let bytes = (256 - b.leading_zeros()).div_ceil(8) as i64;
                     charge!(10 + 50 * bytes);
-                    put!(len - 2, a.pow(b));
-                    sp = len - 1;
-                    pc += 1;
+                    put!(2, a.pow(b));
+                    drop!(1);
+                    skip!(1);
                 }
                 // ORIGIN, GASPRICE, CODESIZE, RETURNDATASIZE and the block's fields
                 0x32 => env!(word(ctx.origin.to())),
@@ -1289,9 +2131,10 @@ impl Evm {
                     .unwrap_or_default()),
                 // CALLDATACOPY, CODECOPY: zero-padded past the end of the source
                 0x37 | 0x39 => {
+                    cold_path();
                     charge!(3);
-                    let len = operands!(3);
-                    let (dest, offset, size) = (at!(len - 1), at!(len - 2), at!(len - 3));
+                    operands!(3);
+                    let (dest, offset, size) = (at!(1), at!(2), at!(3));
                     let size = copy_size!(size);
                     let dest = if size == 0 {
                         0
@@ -1304,14 +2147,15 @@ impl Evm {
                     charge!(3 * size.div_ceil(32) as i64);
                     let source = if op == 0x37 { &call.data.0[..] } else { code };
                     copy_padded(memory, dest, source, offset, size);
-                    sp = len - 3;
-                    pc += 1;
+                    drop!(3);
+                    skip!(1);
                 }
                 // RETURNDATACOPY: halts on a range past the end of the return data
                 0x3E => {
+                    cold_path();
                     charge!(3);
-                    let len = operands!(3);
-                    let (dest, offset, size) = (at!(len - 1), at!(len - 2), at!(len - 3));
+                    operands!(3);
+                    let (dest, offset, size) = (at!(1), at!(2), at!(3));
                     let size = copy_size!(size);
                     let dest = if size == 0 {
                         0
@@ -1332,14 +2176,15 @@ impl Evm {
                         expand!(dest, size);
                         memory[dest..dest + size].copy_from_slice(&ret[offset..offset + size]);
                     }
-                    sp = len - 3;
-                    pc += 1;
+                    drop!(3);
+                    skip!(1);
                 }
                 // MCOPY
                 0x5E => {
+                    cold_path();
                     charge!(3);
-                    let len = operands!(3);
-                    let (dest, offset, size) = (at!(len - 1), at!(len - 2), at!(len - 3));
+                    operands!(3);
+                    let (dest, offset, size) = (at!(1), at!(2), at!(3));
                     let size = copy_size!(size);
                     charge!(3 * size.div_ceil(32) as i64);
                     if size > 0 {
@@ -1349,17 +2194,18 @@ impl Evm {
                         expand!(dest, size);
                         memory.copy_within(offset..offset + size, dest);
                     }
-                    sp = len - 3;
-                    pc += 1;
+                    drop!(3);
+                    skip!(1);
                 }
                 // SLOAD of a slot the state holds (or loads without yielding)
                 0x54 => {
-                    let len = operands!(1);
+                    cold_path();
+                    operands!(1);
                     // Out-of-gas halts stay with the generic path, which charges before reading.
                     if remaining < 2100 {
                         generic!();
                     }
-                    let key = int(at!(len - 1));
+                    let key = int(at!(1));
                     let Some((val, cold)) = state.get_warm(&ctx.this, &key) else {
                         generic!();
                     };
@@ -1367,55 +2213,62 @@ impl Evm {
                     if amsterdam {
                         state.access_key(&ctx.this, &key);
                     }
-                    put!(len - 1, word(val));
-                    pc += 1;
+                    put!(1, word(val));
+                    skip!(1);
                 }
                 // SSTORE before Amsterdam's state gas, outside static calls and above the stipend
                 0x55 => {
+                    cold_path();
                     if amsterdam || ctx.is_static || remaining <= 2300 {
                         generic!();
                     }
-                    let len = operands!(2);
-                    let (key, val) = (int(at!(len - 1)), int(at!(len - 2)));
-                    // Writes only if the gas is there; otherwise the generic path halts.
+                    operands!(2);
+                    let (key, val) = (int(at!(1)), int(at!(2)));
+                    // Writes only if the gas is there; otherwise the generic path halts. (The
+                    // closure gets a copy of the gas left: a closure that borrowed `remaining`
+                    // would keep it in memory for the whole loop wherever this is a call.)
                     let (mut gas, mut gas_refund) = (0, 0);
+                    let available = remaining;
                     let stored = state.store_warm_if(&ctx.this, &key, val, |cur, org, cold| {
                         let (cost, refunded) = crate::ops::store::sstore_gas(val, cur, org);
                         gas = cost + if cold { 2100 } else { 0 };
                         gas_refund = refunded;
-                        remaining >= gas
+                        available >= gas
                     });
                     if stored != Some(true) {
                         generic!();
                     }
                     remaining -= gas;
                     *refund += gas_refund;
-                    sp = len - 2;
-                    pc += 1;
+                    drop!(2);
+                    skip!(1);
                 }
                 // TLOAD
                 0x5C => {
+                    cold_path();
                     charge!(100);
-                    let len = operands!(1);
-                    let val = state.tget(&ctx.this, &int(at!(len - 1)));
-                    put!(len - 1, word(val.unwrap_or_default()));
-                    pc += 1;
+                    operands!(1);
+                    let val = state.tget(&ctx.this, &int(at!(1)));
+                    put!(1, word(val.unwrap_or_default()));
+                    skip!(1);
                 }
                 // TSTORE outside static calls
                 0x5D => {
+                    cold_path();
                     if ctx.is_static {
                         generic!();
                     }
                     charge!(100);
-                    let len = operands!(2);
-                    state.tput(ctx.this, int(at!(len - 1)), int(at!(len - 2)));
-                    sp = len - 2;
-                    pc += 1;
+                    operands!(2);
+                    state.tput(ctx.this, int(at!(1)), int(at!(2)));
+                    drop!(2);
+                    skip!(1);
                 }
                 // BALANCE, EXTCODESIZE, EXTCODEHASH of an account the state holds
                 0x31 | 0x3B | 0x3F => {
-                    let len = operands!(1);
-                    let acc: Acc = int(at!(len - 1)).to();
+                    cold_path();
+                    operands!(1);
+                    let acc: Acc = int(at!(1)).to();
                     let value = match op {
                         0x31 => state.balance(&acc).map(word),
                         0x3B => state.code_size(&acc).map(U256::from),
@@ -1442,11 +2295,12 @@ impl Evm {
                     if amsterdam {
                         state.access(&acc);
                     }
-                    put!(len - 1, value);
-                    pc += 1;
+                    put!(1, value);
+                    skip!(1);
                 }
                 // SELFBALANCE
                 0x47 => {
+                    cold_path();
                     let Some(balance) = state.balance(&ctx.this) else {
                         generic!();
                     };
@@ -1455,16 +2309,20 @@ impl Evm {
                         state.access(&ctx.this);
                     }
                     push!(word(balance));
-                    pc += 1;
+                    skip!(1);
                 }
-                // LOG0..LOG4 outside static calls
-                0xA0..=0xA4 => {
+                // LOG0..LOG4 outside static calls. (Listed one by one, like every other opcode:
+                // a range, or a catch-all arm, is tested before the match's jump table, on every
+                // instruction, and keeps the compiler from giving each arm a jump of its own.)
+                #[allow(clippy::manual_range_patterns)]
+                0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 => {
+                    cold_path();
                     if ctx.is_static {
                         generic!();
                     }
                     let n = (op - 0xA0) as usize;
-                    let len = operands!(2 + n);
-                    let (offset, size) = (at!(len - 1), at!(len - 2));
+                    operands!(2 + n);
+                    let (offset, size) = (at!(1), at!(2));
                     let size = copy_size!(size);
                     let offset = if size == 0 {
                         0
@@ -1476,19 +2334,113 @@ impl Evm {
                         expand!(offset, size);
                     }
                     let data = memory[offset..offset + size].to_vec();
-                    let topics = (0..n).map(|i| int(at!(len - 3 - i))).collect();
+                    // Through a copy of the stack pointer, which the closure may borrow: see
+                    // SSTORE.
+                    let words = top;
+                    // SAFETY: as for `at!`: `operands!` checked that the stack holds the topics.
+                    let topics = (0..n).map(|i| int(unsafe { *words.sub(3 + i) })).collect();
                     state.log(&ctx.this, data.into(), topics);
-                    sp = len - 2 - n;
-                    pc += 1;
+                    drop!(2 + n);
+                    skip!(1);
                 }
-                _ => {
+                // The fused instructions: an arm per opcode of `fused_table`, so that they share
+                // the match's jump table.
+                0xA5 => fused_op!(0xA5),
+                0xA6 => fused_op!(0xA6),
+                0xA7 => fused_op!(0xA7),
+                0xA8 => fused_op!(0xA8),
+                0xA9 => fused_op!(0xA9),
+                0xAA => fused_op!(0xAA),
+                0xAB => fused_op!(0xAB),
+                0xAC => fused_op!(0xAC),
+                0xAD => fused_op!(0xAD),
+                0xAE => fused_op!(0xAE),
+                0xAF => fused_op!(0xAF),
+                0xB0 => fused_op!(0xB0),
+                0xB1 => fused_op!(0xB1),
+                0xB2 => fused_op!(0xB2),
+                0xB3 => fused_op!(0xB3),
+                0xB4 => fused_op!(0xB4),
+                0xB5 => fused_op!(0xB5),
+                0xB6 => fused_op!(0xB6),
+                0xB7 => fused_op!(0xB7),
+                0xB8 => fused_op!(0xB8),
+                0xB9 => fused_op!(0xB9),
+                0xBA => fused_op!(0xBA),
+                0xBB => fused_op!(0xBB),
+                0xBC => fused_op!(0xBC),
+                0xBD => fused_op!(0xBD),
+                0xBE => fused_op!(0xBE),
+                0xBF => fused_op!(0xBF),
+                0xC0 => fused_op!(0xC0),
+                0xC1 => fused_op!(0xC1),
+                0xC2 => fused_op!(0xC2),
+                0xC3 => fused_op!(0xC3),
+                0xC4 => fused_op!(0xC4),
+                0xC5 => fused_op!(0xC5),
+                0xC6 => fused_op!(0xC6),
+                0xC7 => fused_op!(0xC7),
+                0xC8 => fused_op!(0xC8),
+                0xC9 => fused_op!(0xC9),
+                0xCA => fused_op!(0xCA),
+                0xCB => fused_op!(0xCB),
+                0xCC => fused_op!(0xCC),
+                0xCD => fused_op!(0xCD),
+                0xCE => fused_op!(0xCE),
+                0xCF => fused_op!(0xCF),
+                0xD0 => fused_op!(0xD0),
+                0xD1 => fused_op!(0xD1),
+                0xD2 => fused_op!(0xD2),
+                0xD3 => fused_op!(0xD3),
+                0xD4 => fused_op!(0xD4),
+                0xD5 => fused_op!(0xD5),
+                0xD6 => fused_op!(0xD6),
+                0xD7 => fused_op!(0xD7),
+                0xD8 => fused_op!(0xD8),
+                0xD9 => fused_op!(0xD9),
+                0xDA => fused_op!(0xDA),
+                0xDB => fused_op!(0xDB),
+                0xDC => fused_op!(0xDC),
+                0xDD => fused_op!(0xDD),
+                0xDE => fused_op!(0xDE),
+                0xDF => fused_op!(0xDF),
+                0xE0 => fused_op!(0xE0),
+                0xE1 => fused_op!(0xE1),
+                0xE2 => fused_op!(0xE2),
+                0xE3 => fused_op!(0xE3),
+                0xE4 => fused_op!(0xE4),
+                0xE5 => fused_op!(0xE5),
+                0xE9 => fused_op!(0xE9),
+                0xEA => fused_op!(0xEA),
+                0xEB => fused_op!(0xEB),
+                0xEC => fused_op!(0xEC),
+                0xED => fused_op!(0xED),
+                0xEE => fused_op!(0xEE),
+                0xEF => fused_op!(0xEF),
+                0x21 => fused_op!(0x21),
+                0x22 => fused_op!(0x22),
+                0x23 => fused_op!(0x23),
+                0x24 => fused_op!(0x24),
+                0x25 => fused_op!(0x25),
+                0x26 => fused_op!(0x26),
+                0x27 => fused_op!(0x27),
+                // Every other opcode (calls, creations, returns, halts and the undefined ones),
+                // listed for the same reason.
+                0x0C | 0x0D | 0x0E | 0x0F | 0x1E | 0x1F | 0x28 | 0x29 | 0x2A | 0x2B | 0x2C
+                | 0x2D | 0x2E | 0x2F | 0x3C | 0x40 | 0x4A | 0x4B | 0x4C | 0x4D | 0x4E | 0x4F
+                | 0xE6 | 0xE7 | 0xE8 | 0xF0 | 0xF1 | 0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0xF7
+                | 0xF8 | 0xF9 | 0xFA | 0xFB | 0xFC | 0xFD | 0xFE => {
                     generic!();
                 }
             }
         };
-        // SAFETY: the words below `sp` are initialized, and `sp` is within the capacity.
-        unsafe { stack.set_len(sp) };
-        self.pc = pc;
+        if !is_fused {
+            table.landed(landed);
+        }
+        let depth = depth!();
+        // SAFETY: the words below `top` are initialized, and it is within the capacity.
+        unsafe { stack.set_len(depth) };
+        self.pc = pc!();
         self.gas.spent = self.gas.limit - remaining;
         result
     }
@@ -1500,7 +2452,7 @@ impl Evm {
         call: &Call,
         state: &mut impl State,
     ) -> Result<StepResult> {
-        let Some(op) = self.code.get(self.pc).copied() else {
+        let Some(op) = self.opcode() else {
             return Ok(StepResult::End);
         };
         let name = ops::OPS[op as usize];
@@ -1614,6 +2566,43 @@ impl Evm {
             }
         }
     }
+}
+
+/// A word as its high and low halves.
+#[inline(always)]
+fn halves(word: U256) -> (u128, u128) {
+    let [a, b, c, d] = word.into_limbs();
+    (
+        u128::from(d) << 64 | u128::from(c),
+        u128::from(b) << 64 | u128::from(a),
+    )
+}
+
+/// Whether `a < b`: the borrow out of `a - b`. Written out here, like [`difference`], so that
+/// it is always part of the fast path's loop: when the compiler leaves `ruint`'s own as a call,
+/// the loop's gas, stack pointer and instruction pointer must survive that call in its hottest
+/// instructions, and end up in memory.
+#[inline(always)]
+fn less(a: U256, b: U256) -> bool {
+    let ((a_high, a_low), (b_high, b_low)) = (halves(a), halves(b));
+    let (_, borrow) = a_low.overflowing_sub(b_low);
+    let (high, first) = a_high.overflowing_sub(b_high);
+    let (_, second) = high.overflowing_sub(u128::from(borrow));
+    first | second
+}
+
+/// `a - b`, wrapping.
+#[inline(always)]
+fn difference(a: U256, b: U256) -> U256 {
+    let ((a_high, a_low), (b_high, b_low)) = (halves(a), halves(b));
+    let (low, borrow) = a_low.overflowing_sub(b_low);
+    let high = a_high.wrapping_sub(b_high).wrapping_sub(u128::from(borrow));
+    U256::from_limbs([
+        low as u64,
+        (low >> 64) as u64,
+        high as u64,
+        (high >> 64) as u64,
+    ])
 }
 
 /// Signed division, rounding toward zero; zero for a zero divisor.
@@ -1755,14 +2744,28 @@ pub struct JumpTable {
     /// One bit per code byte, set at each `JUMPDEST` instruction.
     bits: Box<[u8]>,
     /// The code followed by [`JumpTable::PADDING`] zero (STOP) bytes, so that [`Evm::fast_run`]
-    /// reads opcodes and PUSH data without bound checks.
+    /// reads opcodes and PUSH data without bound checks. In a fused table, the first opcode of
+    /// each sequence in [`fused_table`] is replaced by its fused opcode (see [`fused`]).
     padded: Box<[u8]>,
+    /// Whether the sequences of `padded` are fused.
+    fused: bool,
+    /// The jumps frames took in the code with this table, see [`Self::due`].
+    landed: AtomicU32,
 }
 
 impl JumpTable {
     /// Zero bytes after the code in `padded`: the most a PUSH32 at the last byte reads past it,
-    /// plus the opcode at the position after that.
+    /// plus the opcode at the position after that. No fused instruction is longer.
     const PADDING: usize = 33;
+
+    /// The bytes of code that a jump taken in the code repays fusing: fusing takes time in
+    /// proportion to the code's length, and then saves time in proportion to the instructions
+    /// run (which jumps count well: one about every fifteen), so it pays only for code that
+    /// keeps running. Measured, fusing a byte costs about what an eighth of a jump's worth of
+    /// instructions saves once fused. Code is fused when it has run that much: had it been
+    /// fused from the start, it would have just repaid the cost, and code that ran this much
+    /// tends to run on.
+    const REPAID: usize = 8;
 
     fn padded(code: &[u8]) -> Box<[u8]> {
         let mut padded = Vec::with_capacity(code.len() + Self::PADDING);
@@ -1790,6 +2793,8 @@ impl JumpTable {
         Self {
             bits: bits.into(),
             padded: Self::padded(code),
+            fused: false,
+            landed: AtomicU32::new(0),
         }
     }
 
@@ -1799,7 +2804,54 @@ impl JumpTable {
         Self {
             bits: bitmap.into(),
             padded: Self::padded(code),
+            fused: false,
+            landed: AtomicU32::new(0),
         }
+    }
+
+    /// This table with the instruction sequences of its code fused (see [`fused_table`]).
+    pub fn fused(&self) -> Self {
+        let mut padded = self.padded.to_vec();
+        if !self.fused {
+            let len = padded.len().saturating_sub(Self::PADDING);
+            fused::fuse(&mut padded, len);
+        }
+        Self {
+            bits: self.bits.clone(),
+            padded: padded.into(),
+            fused: true,
+            landed: AtomicU32::new(0),
+        }
+    }
+
+    /// Whether the instruction sequences of the code are fused.
+    pub fn is_fused(&self) -> bool {
+        self.fused
+    }
+
+    /// The opcode of `code` at `pc` as this table's copy of the code has it; `None` where the
+    /// copy does not have the original opcode (past the end, or a fused opcode), or is not a
+    /// copy of code this long.
+    fn original(&self, code: &[u8], pc: usize) -> Option<u8> {
+        if pc >= code.len() || self.padded.len() != code.len() + Self::PADDING {
+            return None;
+        }
+        let op = self.padded[pc];
+        (!self.fused || !fused::replaces(op)).then_some(op)
+    }
+
+    /// Records the `jumps` a frame took while it ran the code with this table.
+    pub fn landed(&self, jumps: u32) {
+        // Not one atomic step: a count lost between threads only delays the fusing.
+        let landed = self.landed.load(Ordering::Relaxed).saturating_add(jumps);
+        self.landed.store(landed, Ordering::Relaxed);
+    }
+
+    /// Whether the code has run enough to repay fusing it (see [`Self::REPAID`]), in a table
+    /// that is not fused. Whoever keeps the table then replaces it with [`Self::fused`].
+    pub fn due(&self) -> bool {
+        let code = self.padded.len().saturating_sub(Self::PADDING);
+        !self.fused && self.landed.load(Ordering::Relaxed) as usize >= code / Self::REPAID
     }
 
     /// Returns whether `pc` is a `JUMPDEST` instruction.
@@ -1859,6 +2911,317 @@ mod tests {
         check::<20>();
         check::<31>();
         check::<32>();
+    }
+
+    /// How a run ended, with what the executor or a later instruction can observe of it. After
+    /// a halt the frame's gas is drained and its stack and memory dropped, so only the reason
+    /// (and the instructions counted) remain.
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        result: String,
+        steps: Option<u64>,
+        frame: Option<(usize, i64, Vec<U256>, Vec<u8>)>,
+    }
+
+    /// How [`outcome`] runs code: with a trace recorded, so on the generic path; on the fast
+    /// path; on the fast path with the code's sequences fused.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Path {
+        Generic,
+        Fast,
+        Fused,
+    }
+
+    /// Runs `code` on `path`.
+    fn outcome(code: &[u8], path: Path, gas: u64, limit: u64) -> Outcome {
+        let mut state = crate::cache::Cache::new();
+        state.set_journal_only(path != Path::Generic);
+        assert_eq!(state.records_trace(), path == Path::Generic);
+        let mut evm = Evm::new(
+            Head::default(),
+            code.to_vec(),
+            gas,
+            Int::ONE,
+            Int::ONE,
+            vec![],
+        );
+        if path == Path::Fused {
+            evm.set_jump_table(Arc::new(JumpTable::new(code).fused()));
+        }
+        let (ctx, call) = (crate::ops::tests::ctx(), crate::ops::tests::call());
+        let (result, steps) = evm.run(&ctx, &call, &mut state, limit).unwrap();
+        let halted = matches!(result, StepResult::Halt(_));
+        let result = match result {
+            StepResult::End => "end".to_string(),
+            StepResult::Ok => "limit".to_string(),
+            StepResult::Return(ret) => format!("return {}", ret.len()),
+            StepResult::Halt(reason) => format!("halt {reason:?}"),
+            _ => "other".to_string(),
+        };
+        Outcome {
+            result,
+            // Without a limit the fast path does not count.
+            steps: (limit != u64::MAX).then_some(steps),
+            frame: (!halted)
+                .then(|| (evm.pc, evm.gas.spent, evm.stack.clone(), evm.memory.clone())),
+        }
+    }
+
+    /// A small deterministic generator (xorshift), so failures reproduce.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len())]
+        }
+
+        fn word(&mut self) -> U256 {
+            U256::from_limbs([self.next(), self.next(), self.next(), self.next()])
+        }
+    }
+
+    /// Appends `op` with PUSH data: jump destinations for PUSH2 from `targets`, otherwise
+    /// values that make comparisons, shifts and memory offsets take their different paths.
+    fn emit(code: &mut Vec<u8>, op: u8, targets: &[usize], rng: &mut Rng) {
+        code.push(op);
+        match op {
+            0x60 => {
+                let random = rng.next() as u8;
+                code.push(rng.pick(&[0, 1, 0x20, 0x40, 0x80, 0xA0, 0xFF, random]));
+            }
+            0x61 => code.extend((rng.pick(targets) as u16).to_be_bytes()),
+            0x63 => code.extend(rng.pick(&[0x1234_5678u32, 0, u32::MAX]).to_be_bytes()),
+            0x62 | 0x64..=0x7F => {
+                let random = rng.next() as u8;
+                let fill = rng.pick(&[0xFF, random]);
+                code.extend((0..op - 0x5F).map(|i| fill.wrapping_add(i)));
+            }
+            _ => {}
+        }
+    }
+
+    /// Stack words for the same purpose: `dest` is a `JUMPDEST`, `dest + 1` is not.
+    fn operand(dest: usize, rng: &mut Rng) -> U256 {
+        match rng.below(12) {
+            0 => U256::ZERO,
+            1 => U256::ONE,
+            2 => U256::from(0x20u32),
+            3 => U256::from(0x1234_5678u32),
+            4 | 5 => U256::from(dest),
+            6 => U256::from(dest + 1),
+            7 => U256::MAX,
+            8 => U256::ONE << 255,
+            9 => U256::from(0x4000u32),
+            10 => U256::ONE << 40,
+            _ => rng.word(),
+        }
+    }
+
+    /// Checks that `code` ends the same way on every path: without a step limit for `gas`
+    /// (every value, to run out at each instruction), and with the step limits in `limits`.
+    fn compare(
+        code: &[u8],
+        gas: impl Iterator<Item = u64>,
+        limits: impl Iterator<Item = u64> + Clone,
+    ) {
+        for gas in gas {
+            for limit in [u64::MAX].into_iter().chain(limits.clone()) {
+                let generic = outcome(code, Path::Generic, gas, limit);
+                for path in [Path::Fast, Path::Fused] {
+                    assert_eq!(
+                        outcome(code, path, gas, limit),
+                        generic,
+                        "{path:?}, gas {gas}, limit {limit}, code {}",
+                        hex::encode(code)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn code_is_fused_once_it_ran_enough() {
+        // JUMPDEST PUSH2 0 JUMP: a loop of 12 gas a turn, in 1000 bytes of code.
+        let mut code = vec![0x5B, 0x61, 0x00, 0x00, 0x56];
+        code.resize(1000, 0x00);
+        let due = (code.len() / JumpTable::REPAID) as u64;
+        let mut cache = crate::cache::Cache::new();
+        cache.set_journal_only(true);
+        let hash = Int::from(7u64);
+        let (ctx, call) = (crate::ops::tests::ctx(), crate::ops::tests::call());
+        // Each frame runs out of gas after `turns` jumps.
+        let turns = due / 4 + 1;
+        for frame in 0..8 {
+            let table = cache.jump_table_with(&hash, || JumpTable::new(&code));
+            assert_eq!(table.is_fused(), frame * turns >= due, "frame {frame}");
+            assert_eq!(table.padded.starts_with(&code), !table.is_fused());
+            let gas = 12 * turns + 5;
+            let mut evm = Evm::new(
+                Head::default(),
+                code.clone(),
+                gas,
+                Int::ONE,
+                Int::ONE,
+                vec![],
+            );
+            evm.set_jump_table(table);
+            let (result, _) = evm.run(&ctx, &call, &mut cache, u64::MAX).unwrap();
+            assert!(matches!(result, StepResult::Halt(HaltReason::OutOfGas)));
+        }
+        // A table on its own (for code without a hash, such as init code) stays as it is.
+        let table = JumpTable::new(&code);
+        table.landed(u32::MAX);
+        table.landed(1);
+        assert!(table.due() && !table.is_fused() && !table.fused().due());
+    }
+
+    #[test]
+    fn fused_opcodes_are_undefined() {
+        for &(code, _) in fused::PATTERNS {
+            assert!(
+                crate::ops::OPS[usize::from(code)].starts_with("INVALID/"),
+                "{code:#04x} is an instruction"
+            );
+        }
+    }
+
+    /// Every fused instruction against the generic path: with too few operands, with a stack
+    /// at its limit, with every amount of gas up to enough, with every step limit, with jumps
+    /// taken, not taken and invalid.
+    #[test]
+    fn fused_instructions_match_the_generic_path() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for &(fused, pattern) in fused::PATTERNS {
+            let req = fused::req(&pattern[..1], &pattern[1..]).operands;
+            // Stack heights around what the sequence needs, then heights around the limit.
+            let heights = (0..=req + 2).map(|height| (0, height));
+            let limit = Evm::STACK_SIZE_LIMIT;
+            let full = (0..=3).map(|free| (limit - free - (req + 1), req + 1));
+            for (fill, height) in heights.chain(full) {
+                for _ in 0..if fill == 0 { 6 } else { 2 } {
+                    // PUSH0s, operands, the sequence, then where it falls through to and where
+                    // it jumps to, each leaving its mark on the stack.
+                    let length: usize = pattern
+                        .iter()
+                        .map(|&op| {
+                            1 + usize::from(op.saturating_sub(0x5F))
+                                * usize::from((0x60..0x80).contains(&op))
+                        })
+                        .sum();
+                    let start = fill + 33 * height;
+                    let dest = start + length + 4;
+                    let mut code = vec![0x5F; fill];
+                    for _ in 0..height {
+                        code.push(0x7F);
+                        code.extend(operand(dest, &mut rng).to_be_bytes::<32>());
+                    }
+                    for &op in pattern {
+                        emit(&mut code, op, &[dest, dest, dest + 1, 0xFFFF], &mut rng);
+                    }
+                    assert_eq!(code.len(), start + length);
+                    // (A `JUMPDEST` first: it is in no sequence, so it ends this one.)
+                    code.extend([0x5B, 0x60, 0xAA, 0x00, 0x5B, 0x60, 0xBB, 0x00]);
+                    assert_eq!(code[dest], 0x5B);
+                    let table = JumpTable::new(&code);
+                    assert_eq!(table.padded[start], code[start]);
+                    assert_eq!(table.fused().padded[start], fused, "not fused");
+
+                    let before = 2 * fill as u64 + 3 * height as u64;
+                    let steps = (fill + height) as u64;
+                    let enough = outcome(&code, Path::Generic, 10_000_000, u64::MAX);
+                    let total = enough.frame.map_or(before + 60, |frame| frame.1 as u64);
+                    let gas = (before.saturating_sub(1)..=(total + 3).min(before + 120))
+                        .chain(total.saturating_sub(1)..=total + 3);
+                    let limits = steps.saturating_sub(1)..=steps + pattern.len() as u64 + 4;
+                    if fill == 0 {
+                        compare(&code, gas, limits);
+                    } else {
+                        // Long runs: fewer of them.
+                        compare(&code, gas.step_by(3), limits.step_by(4));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Random programs of the instructions that fuse (and a few that do not), so that sequences
+    /// overlap, are entered in the middle by jumps, and run out of gas or stack anywhere.
+    #[test]
+    fn random_programs_match_the_generic_path() {
+        const OPS: &[u8] = &[
+            0x01, 0x03, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x1B, 0x1C, 0x50, 0x50, 0x51,
+            0x52, 0x56, 0x57, 0x57, 0x5B, 0x5B, 0x5F, 0x60, 0x60, 0x60, 0x60, 0x61, 0x61, 0x61,
+            0x63, 0x73, 0x7F, 0x80, 0x80, 0x81, 0x81, 0x82, 0x83, 0x84, 0x85, 0x90, 0x90, 0x91,
+            0x92, 0x93, 0x02, 0x19, 0x58, 0xA5, 0xB0, 0x21, 0xEF,
+        ];
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for round in 0..3000 {
+            // Destinations first, so that most PUSH2s can hold one: each is a `JUMPDEST` only if
+            // the instructions happen to put one there.
+            let size = 20 + rng.below(60);
+            let targets: Vec<usize> = (0..6).map(|_| rng.below(size * 2)).collect();
+            let mut code = Vec::new();
+            for _ in 0..size {
+                if targets.contains(&code.len()) {
+                    code.push(0x5B);
+                }
+                emit(&mut code, rng.pick(OPS), &targets, &mut rng);
+            }
+            let gas = [0, 1, 7, 20 + rng.below(100), 300, 5_000].map(|gas| gas as u64);
+            let limits = [0, 1, 2, 3, 5, 8, 13 + rng.below(40), 400].map(|limit| limit as u64);
+            if round % 4 == 0 {
+                compare(&code, (0..150).chain([5_000]), limits.into_iter());
+            } else {
+                compare(&code, gas.into_iter(), limits.into_iter());
+            }
+        }
+    }
+
+    /// Prints what fusing costs per byte of code: `cargo test --release -p yevm-core --lib
+    /// fusing_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn fusing_speed() {
+        const OPS: &[u8] = &[
+            0x01, 0x03, 0x10, 0x14, 0x15, 0x16, 0x1B, 0x50, 0x50, 0x51, 0x52, 0x56, 0x57, 0x5B,
+            0x60, 0x60, 0x60, 0x61, 0x61, 0x63, 0x73, 0x7F, 0x80, 0x81, 0x82, 0x90, 0x91, 0x54,
+            0x35, 0x20, 0xF1, 0x00,
+        ];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut code = Vec::new();
+        while code.len() < 24_000 {
+            emit(&mut code, rng.pick(OPS), &[0x100, 0x200], &mut rng);
+        }
+        let mut padded = code.clone();
+        padded.resize(code.len() + JumpTable::PADDING, 0);
+        let rounds = 2_000;
+        let started = std::time::Instant::now();
+        let mut fused = 0usize;
+        for _ in 0..rounds {
+            let mut copy = padded.clone();
+            fused::fuse(&mut copy, code.len());
+            fused += usize::from(copy[0]);
+        }
+        let with = started.elapsed();
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            let copy = padded.clone();
+            fused += usize::from(copy[0]);
+        }
+        let without = started.elapsed();
+        let per_byte = (with - without).as_nanos() as f64 / (rounds * code.len()) as f64;
+        println!("fuse: {per_byte:.2} ns per byte of code ({fused})");
     }
 
     #[test]

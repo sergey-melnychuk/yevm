@@ -132,17 +132,22 @@ mod spare {
 
     /// Jump tables (and replaced code) kept at most, by code hash.
     const CODES: usize = 1 << 14;
+    /// Slots for the jump tables last looked up: enough that the contracts a node keeps
+    /// running find theirs there, without the map.
+    const RECENT: usize = 1 << 14;
 
     thread_local! {
         static SPARE: RefCell<Option<Cache>> = const { RefCell::new(None) };
     }
 
     pub(super) fn take() -> Cache {
-        SPARE
+        let mut cache = SPARE
             .try_with(|spare| spare.borrow_mut().take())
             .ok()
             .flatten()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        cache.recent_tables(RECENT);
+        cache
     }
 
     pub(super) fn keep(mut cache: Cache) {
