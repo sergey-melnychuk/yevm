@@ -501,10 +501,36 @@ pub enum StepResult {
     /// [`Evm::take_call`]), so that this result stays small enough to be returned without a
     /// copy routine at every return from [`Evm::run`].
     Call(CallMode),
+    /// A call made by [`Evm::run`] itself, without [`Evm::step`]: [`Evm::entering`] says which,
+    /// and the callee's code is there as for [`StepResult::Call`].
+    Enter,
     Return(Vec<u8>),
     Revert(Vec<u8>),
+    /// A RETURN or STOP, or with `revert` a REVERT, made by [`Evm::run`] itself: the data is
+    /// the `size` bytes at `offset` of the frame's memory, left there for whoever takes it.
+    Exit {
+        offset: usize,
+        size: usize,
+        revert: bool,
+    },
     Halt(HaltReason),
     Fetch(Fetch),
+}
+
+/// A call that [`Evm::run`] made itself, for the executor to enter: the instruction is done
+/// (its operands popped, its gas charged, memory expanded), and the frame is still to be set up.
+#[derive(Clone, Copy)]
+pub struct Entering {
+    /// The instruction: CALL, STATICCALL or DELEGATECALL.
+    pub op: u8,
+    /// The account called.
+    pub to: Acc,
+    /// The gas the call's frame gets.
+    pub gas: u64,
+    /// Where the call's data is in the caller's memory, as offset and size.
+    pub args: (usize, usize),
+    /// Where in the caller's memory the return data goes.
+    pub ret: (usize, usize),
 }
 
 impl From<HaltReason> for StepResult {
@@ -671,7 +697,7 @@ mod spare {
     /// The most stacks (32 KiB each) and memories kept per thread.
     const FRAMES: usize = 64;
     /// Larger memories are freed rather than kept.
-    const MEMORY: usize = 1 << 16;
+    pub(super) const MEMORY: usize = 1 << 16;
 
     #[derive(Default)]
     struct Spare {
@@ -762,6 +788,8 @@ pub struct Evm {
     /// The call of the instruction that yielded [`StepResult::Call`], until the executor
     /// takes it.
     call: Option<Call>,
+    /// The call behind the last [`StepResult::Enter`].
+    pub entering: Entering,
     /// Accounts and slots the instruction read (EIP-7928), recorded in the state once it
     /// completes or halts.
     pub(crate) pending_access: Vec<Acc>,
@@ -820,6 +848,13 @@ impl Evm {
             new_account_charged: false,
             callee_code: None,
             call: None,
+            entering: Entering {
+                op: 0,
+                to: Acc::ZERO,
+                gas: 0,
+                args: (0, 0),
+                ret: (0, 0),
+            },
             pending_access: Vec::new(),
             pending_access_keys: Vec::new(),
             pending_acc_warmup: [Acc::ZERO; 2],
@@ -828,9 +863,53 @@ impl Evm {
         }
     }
 
+    /// Sets the interpreter of a frame that ended up for another frame, like [`Self::new`],
+    /// in place: it keeps its stack, memory and buffers, emptied, and the header if `head` is
+    /// the one it has. With `code` it runs that code, and its jump table is to be set; without,
+    /// the code it ran before, whose jump table it keeps.
+    pub fn renew(
+        &mut self,
+        head: &Arc<Head>,
+        code: Option<Code>,
+        gas: u64,
+        chain_id: Int,
+        gas_price: Int,
+        blob_hashes: &[Int],
+    ) {
+        self.pc = 0;
+        self.gas = Gas::new(gas);
+        self.stack.clear();
+        // A frame that grew its memory far keeps it no longer than a pooled one would; the
+        // same for the return data it held.
+        empty(&mut self.memory);
+        empty(&mut self.ret);
+        if let Some(code) = code {
+            self.code = code;
+            self.jumpdests = None;
+        }
+        if !Arc::ptr_eq(&self.head, head) {
+            self.head = head.clone();
+        }
+        self.chain_id = chain_id;
+        self.gas_price = gas_price;
+        self.blob_hashes.clear();
+        self.blob_hashes.extend_from_slice(blob_hashes);
+        self.call = None;
+        self.step = None;
+        self.reset();
+    }
+
     /// Takes the call of the instruction that yielded [`StepResult::Call`].
     pub fn take_call(&mut self) -> Option<Call> {
         self.call.take()
+    }
+
+    /// Whether the frame's jump table is set and in its final form: fused, so that nothing
+    /// about it changes any more (see [`JumpTable::due`]).
+    pub fn has_final_jump_table(&self) -> bool {
+        self.jumpdests
+            .as_ref()
+            .is_some_and(|table| table.is_fused())
     }
 
     /// Returns whether `acc` is cold: neither warm in `state` nor warmed by the instruction being
@@ -1152,11 +1231,152 @@ impl Evm {
                 return Ok((StepResult::Ok, steps));
             }
             steps += 1;
+            if let Some(result) = self.direct(state) {
+                return Ok((result, steps));
+            }
             match self.step(ctx, call, state)? {
                 StepResult::Ok => {}
                 result => return Ok((result, steps)),
             }
         }
+    }
+
+    /// Executes the instruction at `pc` if it is one of those that end most runs of the fast
+    /// path, a call or a return, and is as plain as most of them are: then it needs nothing of
+    /// what [`Self::step`] is built for (an instruction that is retried after a fetch, traced,
+    /// or halts), and `step` costs several times the instruction. Returns `None`, having
+    /// changed nothing, for every other instruction and every other case, which are `step`'s:
+    /// the two must agree only where this one answers.
+    #[inline]
+    fn direct<S: State>(&mut self, state: &mut S) -> Option<StepResult> {
+        const STOP: u8 = 0x00;
+        const RETURN: u8 = 0xF3;
+        const REVERT: u8 = 0xFD;
+        match self.opcode()? {
+            op @ (Self::CALL | Self::DELEGATECALL | Self::STATICCALL) => {
+                self.direct_call(op, state)
+            }
+            STOP => Some(StepResult::Exit {
+                offset: 0,
+                size: 0,
+                revert: false,
+            }),
+            op @ (RETURN | REVERT) => {
+                let len = self.stack.len();
+                if len < 2 {
+                    return None;
+                }
+                let (offset, size) = memory_range(self.stack[len - 1], self.stack[len - 2])?;
+                let cost = self.mem_expand_cost(&[(offset, size)]);
+                if self.gas.remaining() < cost {
+                    return None;
+                }
+                self.gas.spent += cost;
+                let end = (offset + size).div_ceil(32) * 32;
+                if end > self.memory.len() {
+                    grow_zeroed(&mut self.memory, end);
+                }
+                self.stack.truncate(len - 2);
+                Some(StepResult::Exit {
+                    offset,
+                    size,
+                    revert: op == REVERT,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    const CALL: u8 = 0xF1;
+    const DELEGATECALL: u8 = 0xF4;
+    const STATICCALL: u8 = 0xFA;
+
+    /// CALL, STATICCALL and DELEGATECALL as [`ops::calls`] has them, for a call that sends no
+    /// value to an account that is loaded, has code and is not a precompile, before Amsterdam,
+    /// with the gas to pay for it. Everything is checked before anything changes.
+    #[inline(never)]
+    fn direct_call<S: State>(&mut self, op: u8, state: &mut S) -> Option<StepResult> {
+        let spec = self.head.spec;
+        // Amsterdam's state gas and its list of what was read are the generic path's.
+        if spec.state_gas() {
+            return None;
+        }
+        // CALL has a value between the address and the ranges.
+        let operands = if op == Self::CALL { 7 } else { 6 };
+        let len = self.stack.len();
+        if len < operands {
+            return None;
+        }
+        // The `n`th operand, the first being the top of the stack.
+        let at = |n: usize| self.stack[len - 1 - n];
+        let (gas, to) = (at(0), at(1));
+        // A call that sends value moves balances, may pay for a new account and adds a stipend.
+        if op == Self::CALL && !at(2).is_zero() {
+            return None;
+        }
+        let args = memory_range(at(operands - 4), at(operands - 3))?;
+        let ret = memory_range(at(operands - 2), at(operands - 1))?;
+        let to: Acc = int(to).to();
+        if crate::misc::is_precompile(&to) {
+            return None;
+        }
+        // The account called and, if its code delegates (EIP-7702), the account whose code runs,
+        // each charged as an access and warmed if cold; an account that delegates to itself is
+        // warm by then.
+        let target = state.call_target(&to)?;
+        let cold_account = spec.cold_account();
+        let mut cost = if target.cold { cold_account } else { 100 };
+        let (code, delegate) = match target.code.0.delegation() {
+            None => (target.code, None),
+            Some(delegate) => {
+                let inner = state.call_target(&delegate)?;
+                let cold = inner.cold && delegate != to;
+                cost += if cold { cold_account } else { 100 };
+                (inner.code, cold.then_some(delegate))
+            }
+        };
+        // A frame without code runs nothing; the generic path has that case.
+        if code.0.is_empty() {
+            return None;
+        }
+        cost += self.mem_expand_cost(&[args, ret]);
+        let remaining = self.gas.remaining();
+        if remaining < cost {
+            return None;
+        }
+
+        // From here on nothing fails.
+        if target.cold {
+            state.warm_acc(&to);
+        }
+        if let Some(delegate) = delegate {
+            state.warm_acc(&delegate);
+        }
+        let end = [args, ret]
+            .iter()
+            .filter(|(_, size)| *size > 0)
+            .map(|(offset, size)| (offset + size).div_ceil(32) * 32)
+            .max()
+            .unwrap_or(0);
+        if end > self.memory.len() {
+            grow_zeroed(&mut self.memory, end);
+        }
+        // EIP-150: at most 63/64 of what is left goes to the call.
+        let available = (remaining - cost) as u64;
+        let gas = u64::try_from(gas)
+            .unwrap_or(u64::MAX)
+            .min(available - available / 64);
+        self.gas.spent += cost + gas as i64;
+        self.stack.truncate(len - operands);
+        self.callee_code = Some(code);
+        self.entering = Entering {
+            op,
+            to,
+            gas,
+            args,
+            ret,
+        };
+        Some(StepResult::Enter)
     }
 
     /// [`Self::run`] on the generic path only, for a state that records a trace.
@@ -2704,6 +2924,29 @@ pub(crate) fn code_hash(account: &crate::state::Account) -> Int {
     }
 }
 
+/// Empties a buffer that a frame kept built reuses, keeping its allocation unless that is larger
+/// than the memories kept for reuse are.
+pub(crate) fn empty(buffer: &mut Vec<u8>) {
+    if buffer.capacity() > spare::MEMORY {
+        *buffer = Vec::new();
+    } else {
+        buffer.clear();
+    }
+}
+
+/// The range of `size` bytes at `offset` as numbers, if [`mem_check_int`] passes it; an empty
+/// range, which may start anywhere, as one that starts at zero.
+#[inline]
+fn memory_range(offset: U256, size: U256) -> Option<(usize, usize)> {
+    if size.is_zero() {
+        return Some((0, 0));
+    }
+    let size = usize::try_from(size)
+        .ok()
+        .filter(|&size| size <= Evm::MEMORY_SIZE_LIMIT)?;
+    Some((memory_offset(offset, size)?, size))
+}
+
 /// Returns `offset` if `size` bytes at it fit in [`Evm::MEMORY_SIZE_LIMIT`], like
 /// [`mem_check_int`] for a nonzero `size`.
 #[inline(always)]
@@ -2977,6 +3220,12 @@ mod tests {
             StepResult::End => "end".to_string(),
             StepResult::Ok => "limit".to_string(),
             StepResult::Return(ret) => format!("return {}", ret.len()),
+            // A return the fast path's `run` makes itself.
+            StepResult::Exit {
+                size,
+                revert: false,
+                ..
+            } => format!("return {size}"),
             StepResult::Halt(reason) => format!("halt {reason:?}"),
             _ => "other".to_string(),
         };

@@ -29,11 +29,15 @@ use reth_evm_ethereum::EthEvmEnv;
 use yevm_core::{
     Call, Int, Tx,
     cache::{Cache, cut_back},
-    exe::{CallFrame, CallResult, Executor},
+    exe::{CallResult, CallStack, Executor},
     misc::is_precompile,
     state::{Account, State},
 };
 use yevm_misc::buf::Buf;
+
+/// The frames kept built from one transaction to the next: as deep as transactions usually
+/// call. A frame holds its stack, 32 KiB.
+const FRAMES: usize = 16;
 
 /// The earliest specification yevm implements.
 ///
@@ -118,8 +122,9 @@ pub struct YevmEvm<'a> {
     /// An account's changed storage while [`Self::commit_in_place`] commits it, reused to keep
     /// its allocation.
     storage: StorageOverlay,
-    /// The call stack of the last transaction, empty: the next one's frames go where its were.
-    frames: Vec<CallFrame>,
+    /// The call stack of the last transaction, with no frame live: the next one's frames are
+    /// set up in the frames it left built.
+    frames: CallStack,
     env: EthEvmEnv,
     /// Inspector installed by callers; its presence makes execution fail since yevm cannot run
     /// it.
@@ -184,7 +189,7 @@ impl<'a> YevmEvm<'a> {
             cache,
             originals: AddressMap::default(),
             storage: StorageOverlay::default(),
-            frames: Vec::new(),
+            frames: CallStack::default(),
             env,
             inspector: None,
         }
@@ -361,7 +366,7 @@ impl<'a> YevmEvm<'a> {
         let outcome = poll_once(executor.run(tx, head, &mut state, &NoChain));
         let error = state.into_error();
         self.frames = std::mem::take(&mut executor.callstack);
-        self.frames.clear();
+        self.frames.keep(FRAMES);
         let outcome = outcome?;
         if let Some(error) = error {
             return Err(HandlerError::Database(error));

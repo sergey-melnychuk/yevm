@@ -249,7 +249,7 @@ impl CallResult {
 
 pub struct Executor {
     pub call: Call,
-    pub callstack: Vec<CallFrame>,
+    pub callstack: CallStack,
     /// Effective gas price for GASPRICE opcode (min(max_fee, base_fee + priority) for EIP-1559).
     effective_gas_price: Int,
     /// Interpreter step budget for the whole transaction; `None` leaves gas as the only bound.
@@ -277,6 +277,9 @@ pub enum Outcome {
 pub struct CallFrame {
     pub call: Call,
     pub evm: Evm,
+    /// The hash of the code the frame runs; zero if the code is none or its hash unknown (init
+    /// code).
+    code_hash: Int,
     pub ctx: Context,
     pub checkpoint: usize,
     /// Return-data target (ret_offset, ret_size) for the parent frame's CALL/STATICCALL.
@@ -287,6 +290,80 @@ pub struct CallFrame {
     /// Whether the caller paid a new account's state gas for this frame, which it gets back
     /// if the frame fails (EIP-8037).
     pub new_account: bool,
+}
+
+/// The frames of a transaction's calls, the innermost last.
+///
+/// A frame that ends is not dropped: it stays built above the live ones, and the next frame at
+/// its depth is set up in it, with its stack, memory and buffers. Nothing as large as a frame
+/// is then built or copied per call, and since the calls at one depth often run the same code
+/// one after another, the code and its jump table are often there as well.
+#[derive(Default)]
+pub struct CallStack {
+    /// The live frames, then those kept built.
+    frames: Vec<CallFrame>,
+    live: usize,
+}
+
+impl CallStack {
+    /// Whether no frame is live.
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    /// The number of live frames.
+    pub fn len(&self) -> usize {
+        self.live
+    }
+
+    /// The innermost live frame.
+    pub fn last_mut(&mut self) -> Option<&mut CallFrame> {
+        self.frames[..self.live].last_mut()
+    }
+
+    /// The live frames, the innermost last.
+    pub fn as_mut_slice(&mut self) -> &mut [CallFrame] {
+        &mut self.frames[..self.live]
+    }
+
+    /// Ends every live frame; they stay built.
+    pub fn clear(&mut self) {
+        self.live = 0;
+    }
+
+    /// Drops the frames kept built beyond `depth` of them, which a transaction that called
+    /// deeper than most left behind.
+    pub fn keep(&mut self, depth: usize) {
+        self.frames.truncate(depth.max(self.live));
+    }
+
+    /// Ends the innermost live frame; it stays built.
+    fn pop(&mut self) {
+        self.live = self.live.saturating_sub(1);
+    }
+
+    /// The live frames and, after them, the frame kept built that the next call's frame is
+    /// set up in, if there is one.
+    fn split(&mut self) -> (&mut [CallFrame], Option<&mut CallFrame>) {
+        let (live, kept) = self.frames.split_at_mut(self.live);
+        (live, kept.first_mut())
+    }
+
+    /// Makes the frame after the live ones live: one that [`Self::split`] returned and the
+    /// caller has set up.
+    fn enter(&mut self) {
+        debug_assert!(self.live < self.frames.len());
+        self.live += 1;
+    }
+
+    /// Adds a live frame where none is kept built.
+    fn push(&mut self, frame: CallFrame) -> &mut CallFrame {
+        debug_assert!(self.live == self.frames.len());
+        self.frames.truncate(self.live);
+        self.frames.push(frame);
+        self.live += 1;
+        self.frames.last_mut().expect("the frame just pushed")
+    }
 }
 
 pub fn intrinsic(
@@ -613,7 +690,7 @@ impl Executor {
     pub fn new(call: Call) -> Self {
         Self {
             call,
-            callstack: vec![],
+            callstack: CallStack::default(),
             effective_gas_price: Int::ZERO,
             max_steps: Some(MAX_STEPS),
             system: false,
@@ -658,7 +735,19 @@ impl Executor {
         if !self.callstack.is_empty() {
             return Err(eyre::eyre!("inconsistent state: call stack empty").into());
         }
+        let result = self.execute(tx, head, state, chain).await;
+        // However the transaction ended, none of its frames is live any more.
+        self.callstack.clear();
+        result
+    }
 
+    async fn execute(
+        &mut self,
+        tx: &Tx,
+        head: &Head,
+        state: &mut impl State,
+        chain: &impl Chain,
+    ) -> Result<CallResult> {
         state.keep_destroyed_balance(head.spec.is(Spec::Amsterdam));
 
         // Txs are executed sequentially and all events they emit land into the
@@ -842,19 +931,24 @@ impl Executor {
         // so all state mutations must come AFTER that to be included.
         prepare(
             &mut self.callstack,
-            frame_head.clone(),
+            &frame_head,
             self.call.clone(),
             mode,
             None,
             None,
             tx.chain_id.to(),
             effective_gas_price,
-            tx.blob_versioned_hashes.clone(),
+            &tx.blob_versioned_hashes,
             state,
             chain,
         )
         .await?;
-        let mut frame = self.callstack.pop().expect("prepare pushes the frame");
+        // The frame stays where it is; the paths below that end the transaction before its
+        // code runs leave it to `run`, which ends it.
+        let frame = self
+            .callstack
+            .last_mut()
+            .expect("prepare makes the frame live");
         // Amsterdam: a system call also gets a reservoir for the slots it may set.
         if self.system && head.spec.state_gas() {
             frame.evm.gas = frame.evm.gas.with_state(16 * crate::gas::STORAGE_SET);
@@ -875,7 +969,8 @@ impl Executor {
                 }
                 if let Err((_, halt)) = charged {
                     state.revert_to(*checkpoint);
-                    return Ok(self.halt_before_run(tx, head, frame, reservoir, halt, state, floor));
+                    let at = (frame.checkpoint, frame.evm.gas);
+                    return Ok(self.halt_before_run(tx, head, at, reservoir, halt, state, floor));
                 }
             }
             frame.evm.gas.state_commit();
@@ -903,7 +998,8 @@ impl Executor {
                     state.revert_to(checkpoint);
                 }
                 let halt = HaltReason::CreateCollision;
-                return Ok(self.halt_before_run(tx, head, frame, reservoir, halt, state, floor));
+                let at = (frame.checkpoint, frame.evm.gas);
+                return Ok(self.halt_before_run(tx, head, at, reservoir, halt, state, floor));
             }
             // EIP-8037: a creation into an address that was empty pays for the new account.
             let empty = existing_nonce.is_zero()
@@ -917,7 +1013,8 @@ impl Executor {
                     crate::evm::EvmYield::Halt(halt) => halt,
                     _ => HaltReason::OutOfGas,
                 };
-                return Ok(self.halt_before_run(tx, head, frame, reservoir, halt, state, floor));
+                let at = (frame.checkpoint, frame.evm.gas);
+                return Ok(self.halt_before_run(tx, head, at, reservoir, halt, state, floor));
             }
             if !existing_nonce.is_zero() || has_code {
                 // Collision: drain gas, revert, return failure
@@ -960,7 +1057,8 @@ impl Executor {
                 state.revert_to(checkpoint);
             }
             let halt = HaltReason::OutOfGas;
-            return Ok(self.halt_before_run(tx, head, frame, reservoir, halt, state, floor));
+            let at = (frame.checkpoint, frame.evm.gas);
+            return Ok(self.halt_before_run(tx, head, at, reservoir, halt, state, floor));
         }
         if let Some((cost, delegate)) = delegation_access {
             if frame.evm.gas.remaining() < cost {
@@ -968,7 +1066,8 @@ impl Executor {
                     state.revert_to(checkpoint);
                 }
                 let halt = HaltReason::OutOfGas;
-                return Ok(self.halt_before_run(tx, head, frame, reservoir, halt, state, floor));
+                let at = (frame.checkpoint, frame.evm.gas);
+                return Ok(self.halt_before_run(tx, head, at, reservoir, halt, state, floor));
             }
             frame.evm.gas.spent += cost;
             state.access(&delegate);
@@ -1044,7 +1143,6 @@ impl Executor {
         if state.records_trace() {
             state.emit(Event::Call(self.call.clone(), mode));
         }
-        self.callstack.push(frame);
 
         let mut result: Option<CallResult> = None;
         let mut last_popped_checkpoint: Option<usize> = None;
@@ -1138,9 +1236,103 @@ impl Executor {
             });
             let (step_result, executed) = this.evm.run(&this.ctx, &this.call, state, limit)?;
             steps += executed;
+            // A return that `run` made itself left its data in the frame's memory, for the
+            // caller's frame to copy from. Init code returns the code to deploy, and the
+            // transaction's own frame returns to nobody's memory: their data is copied out, as
+            // the instruction would have, for the arms that have these cases.
+            let step_result = match step_result {
+                StepResult::Exit {
+                    offset,
+                    size,
+                    revert,
+                } if this.is_create || this.ctx.depth == 0 => {
+                    let data = this.evm.memory[offset..offset + size].to_vec();
+                    if revert {
+                        StepResult::Revert(data)
+                    } else {
+                        StepResult::Return(data)
+                    }
+                }
+                other => other,
+            };
             match step_result {
                 StepResult::Ok => {
                     continue;
+                }
+                StepResult::Enter => {
+                    // A call that `run` made itself: no value, a callee with code that is no
+                    // precompile, before Amsterdam, and no trace. What follows is what the
+                    // arm of `StepResult::Call` and `prepare` do for such a call, in their
+                    // order, without what they do for the other kinds.
+                    let entering = this.evm.entering;
+                    let code = this.evm.callee_code.take().expect("the callee's code");
+                    // EIP-211: a call clears the return data.
+                    this.evm.ret.clear();
+                    if this.ctx.depth + 1 > MAX_CALL_DEPTH {
+                        // Too deep: the call fails without a frame, and its gas comes back.
+                        this.evm.gas.spent -= entering.gas as i64;
+                        let _ = this.evm.push(Int::ZERO);
+                        this.evm.apply(state);
+                        this.evm.pc += 1;
+                        this.target = (0, 0);
+                        continue;
+                    }
+                    this.target = entering.ret;
+                    enter(
+                        &mut self.callstack,
+                        &frame_head,
+                        code,
+                        tx.chain_id.to(),
+                        self.effective_gas_price,
+                        &tx.blob_versioned_hashes,
+                        state,
+                    );
+                }
+                StepResult::Exit {
+                    offset,
+                    size,
+                    revert,
+                } => {
+                    // A RETURN or REVERT that `run` made itself, in a frame with a caller: what
+                    // the arms of `StepResult::Return` and `StepResult::Revert` do, and then
+                    // what the top of this loop does with their result, except that the data
+                    // goes from this frame's memory straight to the caller's.
+                    self.outcome = Some(if revert {
+                        Outcome::Revert
+                    } else {
+                        Outcome::Return
+                    });
+                    let mut gas = this.evm.gas;
+                    if revert {
+                        state.revert_to(this.checkpoint);
+                        gas.state_restore();
+                    }
+                    let new_account = this.new_account;
+                    let [.., caller, this] = self.callstack.as_mut_slice() else {
+                        unreachable!("a frame at a depth above zero has a caller");
+                    };
+                    let data = &this.evm.memory[offset..offset + size];
+                    last_popped_checkpoint = None;
+                    let _ = caller.evm.push(if revert { Int::ZERO } else { Int::ONE });
+                    // EIP-211: return data (success or revert) is written to memory at
+                    // ret_offset.
+                    let (target, room) = caller.target;
+                    if room > 0 {
+                        let _ = caller.evm.mem_put(target, room, data);
+                    }
+                    caller.evm.ret.clear();
+                    caller.evm.ret.extend_from_slice(data);
+                    // The caller gets the gas the frame did not use, and its refund unless it
+                    // reverted.
+                    caller.evm.gas.spent -= (gas.limit - gas.spent).max(0);
+                    if !revert {
+                        caller.evm.gas.refund += gas.refund;
+                    }
+                    merge_state_gas(&mut caller.evm.gas, &gas, !revert, new_account);
+                    caller.evm.apply(state);
+                    caller.evm.pc += 1;
+                    caller.target = (0, 0);
+                    self.callstack.pop();
                 }
                 StepResult::End => {
                     this.evm.apply(state);
@@ -1165,7 +1357,7 @@ impl Executor {
                     });
                     last_popped_checkpoint = Some(this.checkpoint);
                     last_new_account = this.new_account;
-                    drop_top(&mut self.callstack);
+                    self.callstack.pop();
                 }
                 StepResult::Call(mode) => {
                     let call = this.evm.take_call().expect("a call was yielded");
@@ -1388,14 +1580,14 @@ impl Executor {
                     let parent = this.ctx;
                     prepare(
                         &mut self.callstack,
-                        frame_head.clone(),
+                        &frame_head,
                         call,
                         mode,
                         callee_code,
                         Some(&parent),
                         tx.chain_id.to(),
                         self.effective_gas_price,
-                        tx.blob_versioned_hashes.clone(),
+                        &tx.blob_versioned_hashes,
                         state,
                         chain,
                     )
@@ -1410,7 +1602,7 @@ impl Executor {
                     // so that reverting the child frame undoes create + value transfer.
                     frame.checkpoint = checkpoint;
                     if frame.ctx.depth > MAX_CALL_DEPTH {
-                        drop_top(&mut self.callstack);
+                        self.callstack.pop();
                         let this = self.callstack.last_mut().expect("the parent frame");
                         state.revert_to(checkpoint);
                         // Return child gas (not consumed on depth failure)
@@ -1437,7 +1629,7 @@ impl Executor {
 
                         let gte = lift(|[a, b]| if a >= b { U256::ONE } else { U256::ZERO });
                         if gte([by0, child_value]).is_zero() {
-                            drop_top(&mut self.callstack);
+                            self.callstack.pop();
                             let this = self.callstack.last_mut().expect("the parent frame");
                             state.revert_to(checkpoint);
                             // Return child gas (not consumed on balance failure)
@@ -1537,7 +1729,7 @@ impl Executor {
                         }
                     });
                     last_new_account = this.new_account;
-                    drop_top(&mut self.callstack);
+                    self.callstack.pop();
                 }
                 StepResult::Revert(ret) => {
                     if state.records_trace() {
@@ -1556,7 +1748,7 @@ impl Executor {
                         gas,
                     });
                     last_new_account = this.new_account;
-                    drop_top(&mut self.callstack);
+                    self.callstack.pop();
                 }
                 StepResult::Halt(reason) => {
                     state.emit(Event::Halt(reason, this.evm.gas.limit.max(0) as u64));
@@ -1570,7 +1762,7 @@ impl Executor {
                         gas: this.evm.gas,
                     });
                     last_new_account = this.new_account;
-                    drop_top(&mut self.callstack);
+                    self.callstack.pop();
                 }
                 StepResult::Fetch(f) => {
                     fetch(f, state, chain).await?;
@@ -1622,14 +1814,13 @@ impl Executor {
         &mut self,
         tx: &Tx,
         head: &Head,
-        mut frame: CallFrame,
+        (checkpoint, mut gas): (usize, Gas),
         reservoir: i64,
         halt: HaltReason,
         state: &mut impl State,
         floor: i64,
     ) -> CallResult {
-        state.revert_to(frame.checkpoint);
-        let gas = &mut frame.evm.gas;
+        state.revert_to(checkpoint);
         gas.spent = gas.limit;
         gas.refund = 0;
         gas.state = reservoir;
@@ -1641,7 +1832,7 @@ impl Executor {
         let mut result = CallResult::Done {
             status: Int::ZERO,
             ret: vec![].into(),
-            gas: frame.evm.gas,
+            gas,
         };
         self.settle(
             tx,
@@ -1693,25 +1884,128 @@ impl Executor {
     }
 }
 
-/// Drops the top frame where it is, without moving it out as `pop` does.
-fn drop_top(callstack: &mut Vec<CallFrame>) {
-    callstack.truncate(callstack.len().saturating_sub(1));
+/// Makes the frame of the call that the innermost frame's [`Evm::run`] made itself (see
+/// [`StepResult::Enter`]) the innermost live one: what [`prepare`] does, for a CALL without
+/// value, a STATICCALL or a DELEGATECALL of `code` (the callee's code with its hash, which the
+/// instruction loaded, an EIP-7702 delegation resolved). The call's data goes from the
+/// caller's memory into the frame, which keeps the buffer it had for it.
+fn enter(
+    callstack: &mut CallStack,
+    head: &Arc<Head>,
+    (code, hash): (Code, Int),
+    chain_id: Int,
+    gas_price: Int,
+    blob_hashes: &[Int],
+    state: &mut impl State,
+) {
+    const DELEGATECALL: u8 = 0xF4;
+    const STATICCALL: u8 = 0xFA;
+    let checkpoint = state.checkpoint();
+    let (live, kept) = callstack.split();
+    let caller = live.last_mut().expect("the frame that made the call");
+    let entering = caller.evm.entering;
+    // DELEGATECALL runs the code as the caller: its account, its sender and its value.
+    let delegates = entering.op == DELEGATECALL;
+    let (by, eth, this) = if delegates {
+        (caller.call.by, caller.call.eth, caller.ctx.this)
+    } else {
+        (caller.ctx.this, Int::ZERO, entering.to)
+    };
+    let ctx = Context {
+        origin: caller.ctx.origin,
+        is_static: caller.ctx.is_static || entering.op == STATICCALL,
+        depth: caller.ctx.depth + 1,
+        this,
+    };
+    let (offset, size) = entering.args;
+    let data = &caller.evm.memory[offset..offset + size];
+    // A zero hash marks code whose hash is not known, which must not share a cached table.
+    let frame = match kept {
+        // The frame that last ended at this depth, set up again where it is.
+        Some(frame) => {
+            // If it ran this code, it keeps the code and its jump table, once that is fused
+            // (see `prepare`).
+            let same =
+                !hash.is_zero() && frame.code_hash == hash && frame.evm.has_final_jump_table();
+            if !same {
+                // The table is looked up below; tell the state so now.
+                if !hash.is_zero() {
+                    state.expect_code(&hash);
+                }
+                frame.code_hash = hash;
+            }
+            let code = (!same).then_some(code);
+            frame
+                .evm
+                .renew(head, code, entering.gas, chain_id, gas_price, blob_hashes);
+            frame.call.by = by;
+            frame.call.to = Some(entering.to);
+            frame.call.gas = entering.gas;
+            frame.call.eth = eth;
+            crate::evm::empty(&mut frame.call.data.0);
+            frame.call.data.0.extend_from_slice(data);
+            frame.ctx = ctx;
+            frame.checkpoint = checkpoint;
+            frame.target = (0, 0);
+            frame.is_create = false;
+            frame.new_account = false;
+            callstack.enter();
+            if same {
+                return;
+            }
+            callstack.last_mut().expect("the frame just entered")
+        }
+        None => {
+            if !hash.is_zero() {
+                state.expect_code(&hash);
+            }
+            let call = Call {
+                by,
+                to: Some(entering.to),
+                gas: entering.gas,
+                eth,
+                data: Buf(data.to_vec()),
+            };
+            callstack.push(CallFrame {
+                call,
+                evm: Evm::new(
+                    head.clone(),
+                    code,
+                    entering.gas,
+                    chain_id,
+                    gas_price,
+                    blob_hashes.to_vec(),
+                ),
+                code_hash: hash,
+                ctx,
+                checkpoint,
+                target: (0, 0),
+                is_create: false,
+                new_account: false,
+            })
+        }
+    };
+    if !hash.is_zero() {
+        frame
+            .evm
+            .set_jump_table(state.jump_table(&hash, &frame.evm.code));
+    }
 }
 
-/// Pushes the frame of `call` onto `callstack`. `callee_code` is the code the frame runs, with
-/// its hash, if the instruction that made the call loaded it (resolving an EIP-7702 delegation
-/// and warming the delegate); otherwise it is looked up here.
+/// Makes the frame of `call` the innermost live one of `callstack`. `callee_code` is the code
+/// the frame runs, with its hash, if the instruction that made the call loaded it (resolving an
+/// EIP-7702 delegation and warming the delegate); otherwise it is looked up here.
 #[allow(clippy::too_many_arguments)]
 async fn prepare(
-    callstack: &mut Vec<CallFrame>,
-    head: Arc<Head>,
+    callstack: &mut CallStack,
+    head: &Arc<Head>,
     mut call: Call,
     mode: CallMode,
     callee_code: Option<(Code, Int)>,
     ctx: Option<&Context>,
     chain_id: Int,
     gas_price: Int,
-    blob_hashes: Vec<Int>,
+    blob_hashes: &[Int],
     state: &mut impl State,
     chain: &impl Chain,
 ) -> Result<()> {
@@ -1794,24 +2088,62 @@ async fn prepare(
     let is_create = matches!(mode, CallMode::Create(_) | CallMode::Create2(_));
     let checkpoint = state.checkpoint();
     let gas = call.gas;
-    callstack.push(CallFrame {
-        call,
-        // Built in the frame rather than moved into it: the interpreter's state is most of a
-        // frame, and a copy of it for every call shows. GASPRICE returns the effective gas
-        // price (EIP-1559: min(max_fee, base_fee + priority)).
-        evm: Evm::new(head, code, gas, chain_id, gas_price, blob_hashes),
-        ctx,
-        checkpoint,
-        target: (0, 0),
-        is_create,
-        new_account: false,
-    });
-    let evm = &mut callstack.last_mut().expect("the frame just pushed").evm;
     // A zero hash marks code whose hash is not known, which must not share a cached table.
-    if let Some(hash) = code_hash.filter(|hash| !hash.is_zero())
-        && !evm.code.is_empty()
-    {
-        evm.set_jump_table(state.jump_table(&hash, &evm.code));
+    let code_hash = code_hash
+        .filter(|hash| !hash.is_zero() && !code.is_empty())
+        .unwrap_or(Int::ZERO);
+    // GASPRICE returns the effective gas price (EIP-1559: min(max_fee, base_fee + priority)).
+    let frame = match callstack.split().1 {
+        // The frame that last ended at this depth, set up again where it is.
+        Some(frame) => {
+            // If it ran this code, it keeps the code and its jump table, once that is fused:
+            // until then the state counts the code's jumps to decide when to fuse it.
+            let same = !code_hash.is_zero()
+                && frame.code_hash == code_hash
+                && frame.evm.has_final_jump_table();
+            let code = (!same).then_some(code);
+            let renewed = code.is_some();
+            frame
+                .evm
+                .renew(head, code, gas, chain_id, gas_price, blob_hashes);
+            frame.call = call;
+            frame.ctx = ctx;
+            frame.checkpoint = checkpoint;
+            frame.target = (0, 0);
+            frame.is_create = is_create;
+            frame.new_account = false;
+            callstack.enter();
+            let frame = callstack.last_mut().expect("the frame just entered");
+            if !renewed {
+                return Ok(());
+            }
+            frame.code_hash = code_hash;
+            frame
+        }
+        // Built in the call stack rather than moved into it: the interpreter's state is most
+        // of a frame, and a copy of it shows.
+        None => callstack.push(CallFrame {
+            call,
+            evm: Evm::new(
+                head.clone(),
+                code,
+                gas,
+                chain_id,
+                gas_price,
+                blob_hashes.to_vec(),
+            ),
+            code_hash,
+            ctx,
+            checkpoint,
+            target: (0, 0),
+            is_create,
+            new_account: false,
+        }),
+    };
+    if !code_hash.is_zero() {
+        frame
+            .evm
+            .set_jump_table(state.jump_table(&code_hash, &frame.evm.code));
     }
     Ok(())
 }
@@ -2064,5 +2396,329 @@ mod tests {
             cache.account(&head.coinbase).is_none(),
             "the coinbase must not be loaded"
         );
+    }
+    /// Serves contracts with given code; every other account is empty.
+    struct Contracts(Vec<(Acc, Vec<u8>)>);
+
+    #[async_trait::async_trait]
+    impl Chain for Contracts {
+        async fn get(&self, _: &Acc, _: &Int) -> eyre::Result<Int> {
+            Ok(Int::ZERO)
+        }
+        async fn acc(&self, acc: &Acc) -> eyre::Result<Account> {
+            let Some((_, code)) = self.0.iter().find(|(address, _)| address == acc) else {
+                return Ok(Account::default());
+            };
+            // An account listed without code is one that only holds a balance.
+            let hash = if code.is_empty() {
+                Int::ZERO
+            } else {
+                keccak256(code)
+            };
+            Ok(Account {
+                value: Int::from(1_000u64),
+                nonce: Int::ONE,
+                code: (code.clone().into(), hash),
+            })
+        }
+        async fn code(&self, acc: &Acc) -> eyre::Result<(Buf, Int)> {
+            self.acc(acc)
+                .await
+                .map(|account| (account.code.0.into(), account.code.1))
+        }
+        async fn nonce(&self, acc: &Acc) -> eyre::Result<u64> {
+            self.acc(acc).await.map(|account| account.nonce.as_u64())
+        }
+        async fn balance(&self, acc: &Acc) -> eyre::Result<Int> {
+            self.acc(acc).await.map(|account| account.value)
+        }
+        async fn head(&self, number: u64) -> eyre::Result<Head> {
+            eyre::bail!("no block hash {number}")
+        }
+        async fn block(&self, number: u64) -> eyre::Result<Block> {
+            eyre::bail!("no block {number}")
+        }
+        async fn chain_id(&self) -> eyre::Result<u64> {
+            Ok(1)
+        }
+    }
+
+    /// A small deterministic generator (xorshift), so failures reproduce.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[(self.next() % items.len() as u64) as usize]
+        }
+    }
+
+    /// Calls and returns that `Evm::run` makes itself (`StepResult::Enter` and
+    /// `StepResult::Exit`) against the generic path, which a recorded trace keeps every
+    /// instruction on: random contracts that call one another, themselves, an account without
+    /// code, precompiles, address zero and an account that delegates (EIP-7702), with CALL,
+    /// STATICCALL and DELEGATECALL, with and without value, with every kind of gas, argument
+    /// range and return range (empty, far, too large), and that end with RETURN, REVERT, STOP,
+    /// an invalid instruction or the end of the code. Both paths must leave the same result,
+    /// gas, outcome and state, before Amsterdam and from it.
+    #[tokio::test]
+    async fn calls_and_returns_match_the_generic_path() {
+        const SENDER: Acc = acc("0x00000000000000000000000000000000000000a5");
+        const EMPTY: Acc = acc("0x00000000000000000000000000000000000000ee");
+        const DELEGATING: Acc = acc("0x00000000000000000000000000000000000000d7");
+        let contracts: Vec<Acc> = (0..4u64).map(|i| Acc::from(0xc0 + i)).collect();
+        let precompiles = [Acc::from(1u64), Acc::from(4u64)];
+
+        fn push(code: &mut Vec<u8>, value: u64) {
+            code.push(0x67); // PUSH8
+            code.extend(value.to_be_bytes());
+        }
+
+        let offsets = [0, 0, 1, 31, 32, 64, 0x100, 0x1000, 0x2_0000, u64::MAX >> 16];
+        let sizes = [0, 0, 1, 4, 32, 33, 64, 0x100, 0x1001, u64::MAX >> 8];
+        let gases = [0, 700, 2_300, 30_000, 200_000, u64::MAX, u64::MAX, u64::MAX];
+
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut entered, mut reverted, mut failed) = (0, 0, 0);
+        for round in 0..1500 {
+            let mut codes: Vec<(Acc, Vec<u8>)> = Vec::new();
+            for &contract in &contracts {
+                let mut code = Vec::new();
+                // What a frame is told about its call: who called, with what value and data,
+                // and as which account. In storage (a halt in a static frame), or in memory,
+                // where a RETURN below may take it from.
+                let told = [0x33, 0x34, 0x30, 0x36, 0x32]; // CALLER CALLVALUE ADDRESS CALLDATASIZE ORIGIN
+                match rng.next() % 3 {
+                    0 => {
+                        // Two of them: a first write to a slot is most of a small frame's gas.
+                        for _ in 0..2 {
+                            let slot = rng.next() % told.len() as u64;
+                            code.push(told[slot as usize]);
+                            push(&mut code, 0x80 + slot);
+                            code.push(0x55); // SSTORE
+                        }
+                        if rng.next().is_multiple_of(2) {
+                            code.extend([0x5F, 0x35]); // PUSH0 CALLDATALOAD
+                            push(&mut code, 0x90);
+                            code.push(0x55);
+                        }
+                    }
+                    1 => {
+                        for (word, op) in told.into_iter().enumerate() {
+                            code.push(op);
+                            push(&mut code, 0x300 + 32 * word as u64);
+                            code.push(0x52); // MSTORE
+                        }
+                        code.extend([0x5F, 0x35]);
+                        push(&mut code, 0x300 + 32 * told.len() as u64);
+                        code.push(0x52);
+                    }
+                    _ => {}
+                }
+                // A slot set and cleared: a refund, which a frame that reverts loses.
+                if rng.next().is_multiple_of(2) {
+                    for value in [1, 0] {
+                        push(&mut code, value);
+                        push(&mut code, 0x70);
+                        code.push(0x55);
+                    }
+                }
+                for slot in 0..1 + rng.next() % 5 {
+                    // Something in memory for the calls to pass on and the frame to return.
+                    code.push(0x7F); // PUSH32
+                    for _ in 0..4 {
+                        code.extend(rng.next().to_be_bytes());
+                    }
+                    push(&mut code, rng.pick(&[0, 32, 64, 0x100]));
+                    code.push(0x52); // MSTORE
+                    // A call: the return range, the argument range, the value, the address, gas.
+                    let op = rng.pick(&[0xF1, 0xF1, 0xF4, 0xFA, 0xFA]);
+                    push(&mut code, rng.pick(&sizes[..9]));
+                    push(&mut code, rng.pick(&offsets[..9]));
+                    push(&mut code, rng.pick(&sizes));
+                    push(&mut code, rng.pick(&offsets));
+                    if op == 0xF1 {
+                        push(&mut code, rng.pick(&[0, 0, 0, 1, 1, 2_000]));
+                    }
+                    let target = match rng.next() % 12 {
+                        0 => EMPTY,
+                        1 => rng.pick(&precompiles),
+                        2 => Acc::ZERO,
+                        3 | 4 => DELEGATING,
+                        _ => rng.pick(&contracts),
+                    };
+                    code.push(0x73); // PUSH20
+                    code.extend(target.as_ref());
+                    push(&mut code, rng.pick(&gases));
+                    code.push(op);
+                    // Keep what came back where the result shows it: the status and the size of
+                    // the return data in storage (a halt in a static frame), the data in memory.
+                    match rng.next() % 4 {
+                        0 => code.push(0x50), // POP
+                        _ => {
+                            push(&mut code, slot);
+                            code.push(0x55); // SSTORE
+                        }
+                    }
+                    if rng.next().is_multiple_of(2) {
+                        code.extend([0x3D, 0x5F, 0x60, 0x80, 0x3E]); // RETURNDATACOPY of all, to 0x80
+                        code.push(0x3D); // RETURNDATASIZE
+                        push(&mut code, 0x40 + slot);
+                        code.push(0x55);
+                        // The first words of what came back.
+                        for word in 0..2 {
+                            push(&mut code, 0x80 + 32 * word);
+                            code.push(0x51); // MLOAD
+                            push(&mut code, 0x50 + 2 * slot + word);
+                            code.push(0x55);
+                        }
+                    }
+                }
+                match rng.next() % 10 {
+                    0 => code.push(0x00), // STOP
+                    1 => code.push(0xFE), // INVALID
+                    2 => {}               // the end of the code
+                    n => {
+                        // Often what the frame was told, where that is in memory.
+                        let told = rng.next().is_multiple_of(2);
+                        push(&mut code, if told { 0xC0 } else { rng.pick(&sizes) });
+                        push(&mut code, if told { 0x300 } else { rng.pick(&offsets) });
+                        code.push(if n < 6 { 0xFD } else { 0xF3 }); // REVERT, RETURN
+                    }
+                }
+                codes.push((contract, code));
+            }
+            let delegate = rng.pick(&contracts);
+            let mut designator = vec![0xEF, 0x01, 0x00];
+            designator.extend(delegate.as_ref());
+            codes.push((DELEGATING, designator));
+            // The sender can pay the value the transaction sends.
+            codes.push((SENDER, Vec::new()));
+
+            let call = Call {
+                by: SENDER,
+                to: Some(contracts[0]),
+                gas: rng.pick(&[60_000, 300_000, 3_000_000, 3_000_000]),
+                eth: Int::from(rng.pick(&[0u64, 0, 7])),
+                data: Buf(rng.next().to_be_bytes().to_vec()),
+            };
+            let tx = Tx {
+                chain_id: 1u64.into(),
+                nonce: Int::ZERO,
+                gas_price: Int::ZERO,
+                max_fee_per_gas: Int::ZERO,
+                max_priority_fee_per_gas: Int::ZERO,
+                access_list: vec![],
+                authorization_list: vec![],
+                blob_versioned_hashes: vec![],
+                max_fee_per_blob_gas: None,
+                hash: Int::ZERO,
+                index: Int::ZERO,
+            };
+            for spec in [crate::Spec::Osaka, crate::Spec::Amsterdam] {
+                let head = Head {
+                    number: 1u64.into(),
+                    gas_limit: Int::from(30_000_000u64),
+                    spec,
+                    ..Head::default()
+                };
+                let mut runs = Vec::new();
+                for journal_only in [true, false] {
+                    let mut cache = Cache::new();
+                    cache.set_journal_only(journal_only);
+                    assert_eq!(cache.records_trace(), !journal_only);
+                    let mut executor = Executor::new(call.clone()).with_max_steps(None);
+                    let result = executor
+                        .run(&tx, &head, &mut cache, &Contracts(codes.clone()))
+                        .await
+                        .unwrap();
+                    let CallResult::Done { status, ret, gas } = result else {
+                        panic!("a call, not a creation");
+                    };
+                    runs.push((
+                        status,
+                        ret.0,
+                        (gas.spent, gas.refund, gas.finalized, gas.state, gas.used),
+                        executor.outcome(),
+                        cache.snapshot(),
+                    ));
+                }
+                let (direct, generic) = (&runs[0], &runs[1]);
+                assert_eq!(direct, generic, "round {round}, {spec:?}: {codes:02x?}");
+                if spec == crate::Spec::Osaka {
+                    // That the rounds exercise what they are for: frames entered (seen as
+                    // statuses stored), reverts, and failures.
+                    let stored: usize = direct.4.iter().map(|(_, _, slots)| slots.len()).sum();
+                    entered += usize::from(stored > 0);
+                    reverted += usize::from(direct.3 == Some(Outcome::Revert));
+                    failed += usize::from(matches!(direct.3, Some(Outcome::Halt(_))));
+                }
+            }
+        }
+        assert!(
+            entered > 300 && reverted > 30 && failed > 100,
+            "{entered} rounds stored, {reverted} reverted, {failed} halted"
+        );
+    }
+    /// A call at the depth limit fails without a frame, on both paths at the same depth: a
+    /// contract that counts its frames in storage and calls itself with all its gas runs in
+    /// 1025 frames, the transaction's and 1024 below it.
+    #[tokio::test]
+    async fn the_depth_limit_matches_the_generic_path() {
+        // PUSH0 SLOAD PUSH1 1 ADD PUSH0 SSTORE; five PUSH0 ADDRESS GAS CALL; STOP
+        const RECURSE: [u8; 16] = [
+            0x5F, 0x54, 0x60, 0x01, 0x01, 0x5F, 0x55, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x30, 0x5A,
+            0xF1, 0x00,
+        ];
+        // Enough that the 1/64 a frame keeps of its gas leaves the deepest one what it needs.
+        let gas = 1u64 << 40;
+        let call = Call {
+            by: acc("0x00000000000000000000000000000000000000a5"),
+            to: Some(CONTRACT),
+            gas,
+            eth: Int::ZERO,
+            data: Buf::default(),
+        };
+        let tx = Tx {
+            chain_id: 1u64.into(),
+            nonce: Int::ZERO,
+            gas_price: Int::ZERO,
+            max_fee_per_gas: Int::ZERO,
+            max_priority_fee_per_gas: Int::ZERO,
+            access_list: vec![],
+            authorization_list: vec![],
+            blob_versioned_hashes: vec![],
+            max_fee_per_blob_gas: None,
+            hash: Int::ZERO,
+            index: Int::ZERO,
+        };
+        let head = Head {
+            number: 1u64.into(),
+            gas_limit: Int::from(gas),
+            ..Head::default()
+        };
+        let mut spent = Vec::new();
+        for journal_only in [true, false] {
+            let mut cache = Cache::new();
+            cache.set_journal_only(journal_only);
+            let result = Executor::new(call.clone())
+                .with_max_steps(None)
+                .run(&tx, &head, &mut cache, &OneContract(&RECURSE))
+                .await
+                .unwrap();
+            assert_eq!(
+                cache.storage(&CONTRACT, &Int::ZERO),
+                Some(Int::from(MAX_CALL_DEPTH as u64 + 1)),
+                "journal only: {journal_only}"
+            );
+            spent.push(result.gas().spent);
+        }
+        assert_eq!(spent[0], spent[1]);
     }
 }
