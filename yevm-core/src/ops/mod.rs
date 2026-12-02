@@ -8,6 +8,7 @@ pub mod basic;
 pub mod calls;
 pub mod chain;
 pub mod logs;
+pub mod mulmod;
 pub mod stack;
 pub mod store;
 

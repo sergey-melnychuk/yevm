@@ -127,7 +127,7 @@ pub fn addmod(evm: &mut Evm) -> EvmResult<()> {
 pub fn mulmod(evm: &mut Evm) -> EvmResult<()> {
     evm.gas_charge(8)?;
     let [a, b, m] = evm.peek()?;
-    let f = lift(|[a, b, m]| a.mul_mod(b, m));
+    let f = lift(|[a, b, m]| super::mulmod::mul_mod(a, b, m));
     let r = f([a, b, m]);
     evm.push(r)?;
     Ok(())

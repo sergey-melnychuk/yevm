@@ -1253,7 +1253,7 @@ impl Evm {
                         if op == 0x08 {
                             a.add_mod(b, m)
                         } else {
-                            a.mul_mod(b, m)
+                            ops::mulmod::mul_mod(a, b, m)
                         }
                     );
                     sp = len - 2;
