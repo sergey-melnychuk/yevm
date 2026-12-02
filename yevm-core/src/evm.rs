@@ -279,11 +279,14 @@ mod fused {
         pub gas: i64,
         /// The words the stack must hold.
         pub operands: usize,
-        /// The words the stack grows by at its deepest point.
-        pub room: usize,
         /// The number of instructions, and of those charged up front.
         pub count: u64,
         pub counted: u64,
+        /// The words the stack is higher by afterwards.
+        pub net: isize,
+        /// The most words the stack may hold above the operands: the stack limit less the
+        /// operands and the words the stack grows by at its deepest point.
+        pub span: usize,
     }
 
     /// The bytes an instruction takes: its opcode and PUSH data.
@@ -358,9 +361,10 @@ mod fused {
         Req {
             gas,
             operands: operands as usize,
-            room: room as usize,
             count: total as u64,
             counted: first.len() as u64,
+            net: height,
+            span: super::Evm::STACK_SIZE_LIMIT - (room + operands) as usize,
         }
     }
 
@@ -1809,7 +1813,7 @@ impl Evm {
                 }
             }};
         }
-        let flag = |b: bool| U256::from(b as u8);
+        let flag = |b: bool| U256::from_limbs([b as u64, 0, 0, 0]);
         // Signed order is unsigned order with the sign bit flipped.
         let signed = |x: U256| {
             let [a, b, c, d] = x.into_limbs();
@@ -1819,21 +1823,23 @@ impl Evm {
         // The fused instructions (see `fused_table`). `fused!` checks that the code is fused, and
         // what the whole sequence needs; when a check fails, the instruction at `pc` runs alone
         // on the generic path, so a failure is found where the plain instructions would find it
-        // (and an undefined opcode of code that is not fused halts as one). Then each
-        // instruction of the sequence runs as its arm above does, without its checks: `seq!`
-        // those charged up front, `rest!` the ones after a memory access, which charge their
-        // own gas.
+        // (and an undefined opcode of code that is not fused halts as one). Then `run!` runs
+        // the instructions of the sequence, without their checks.
         macro_rules! fused {
             ($req:expr) => {{
                 let req: &fused::Req = &$req;
-                let depth = depth!();
-                #[allow(unused_comparisons)]
-                if !is_fused
-                    || remaining < req.gas
-                    || depth < req.operands
-                    || depth + req.room > Self::STACK_SIZE_LIMIT
-                    || (COUNT && *steps + (req.count - 1) > limit)
-                {
+                if !is_fused {
+                    generic!();
+                }
+                if remaining < req.gas {
+                    generic!();
+                }
+                // The stack holds the operands and has room for what is added, as one
+                // comparison: a depth below the operands wraps around to above the bound.
+                if depth!().wrapping_sub(req.operands) > req.span {
+                    generic!();
+                }
+                if COUNT && *steps + (req.count - 1) > limit {
                     generic!();
                 }
                 remaining -= req.gas;
@@ -1854,199 +1860,313 @@ impl Evm {
                 unsafe { ip.add($at).cast::<[u8; $n]>().read_unaligned() }
             }};
         }
-        // A PUSH2's data `$at` bytes after `ip`, as a jump destination.
-        macro_rules! target {
-            ($at:expr) => {
-                usize::from(u16::from_be_bytes(immediate!($at, 2)))
+        // A fused instruction works on a list of the words at the top of the stack, kept while
+        // its instructions expand, top first. A word of the list is one of:
+        // - `(o n)`, the `n`th word from the top as the stack holds it, read only where an
+        //   instruction needs its value;
+        // - `(c name)`, a constant of the code that fits 64 bits (a PUSH of up to 8 bytes);
+        // - `(f name)`, the result of a comparison, a `bool`;
+        // - an identifier, any other value computed since.
+        // PUSH adds a word to the list, DUP, SWAP and POP only reorder it, and the others
+        // replace words by a result. `settle!` then writes the words that are not where the
+        // stack already has them, each once: no word is written to be read back or
+        // overwritten by the next instruction of the sequence, and a comparison that a jump
+        // consumes, or a destination pushed for it, never becomes a 256-bit word at all.
+        //
+        // The value of a word of the list.
+        macro_rules! word {
+            ((o $n:literal)) => {
+                at!($n)
+            };
+            ((c $value:ident)) => {
+                U256::from_limbs([$value, 0, 0, 0])
+            };
+            ((f $value:ident)) => {
+                flag($value)
+            };
+            ($value:ident) => {
+                $value
             };
         }
-        // One instruction of a fused instruction, at `pc`.
-        macro_rules! micro {
-            (PUSH1) => { micro!(@push 1) };
-            (PUSH2) => { micro!(@push 2) };
-            (PUSH4) => { micro!(@push 4) };
-            (PUSH20) => { micro!(@push 20) };
-            (@push $n:literal) => {{
-                put!(0, push_value::<$n>(&immediate!(1, $n)));
-                pushed!();
+        // Whether a word of the list is zero, and whether two are equal: for words the stack
+        // holds, by their limbs (see `limbs!`).
+        macro_rules! zero_word {
+            ((o $n:literal)) => {
+                zero!($n)
+            };
+            ((f $value:ident)) => {
+                !$value
+            };
+            ($value:ident) => {
+                $value.is_zero()
+            };
+        }
+        macro_rules! equal_words {
+            ((o $x:literal), (o $y:literal)) => {
+                equal!($x, $y)
+            };
+            ((o $n:literal), (c $value:ident)) => {{
+                let [low, a, b, c] = limbs!($n);
+                low == $value && (a | b | c) == 0
+            }};
+            ((c $value:ident), (o $n:literal)) => {
+                equal_words!((o $n), (c $value))
+            };
+            ($x:tt, $y:tt) => {
+                word!($x) == word!($y)
+            };
+        }
+        // The destination of a jump from a word of the list, checked to be a `JUMPDEST`.
+        macro_rules! destination {
+            ((c $value:ident)) => {
+                jumpdest!($value as usize)
+            };
+            ($word:tt) => {
+                jump_target!(word!($word))
+            };
+        }
+        // Writes the words of the list (top first) that the stack does not hold in their
+        // place, and moves the top by the sequence's change of height. The list is reversed
+        // and walked from the eighth word up next to the places: every word that moves is read
+        // before any is written.
+        macro_rules! settle {
+            ([$($words:tt)*]) => {
+                settle!(@reverse [$($words)*] [])
+            };
+            (@reverse [$word:tt $($words:tt)*] [$($reversed:tt)*]) => {
+                settle!(@reverse [$($words)*] [$word $($reversed)*])
+            };
+            (@reverse [] [$($reversed:tt)*]) => {
+                settle!(@place [$($reversed)*]
+                    [(o 8) (o 7) (o 6) (o 5) (o 4) (o 3) (o 2) (o 1) (n 0) (n 1) (n 2) (n 3)] [])
+            };
+            (@place [(o 8) $($words:tt)*] [(o 8) $($places:tt)*] [$($writes:tt)*]) => {
+                settle!(@place [$($words)*] [$($places)*] [$($writes)*])
+            };
+            (@place [(o 7) $($words:tt)*] [(o 7) $($places:tt)*] [$($writes:tt)*]) => {
+                settle!(@place [$($words)*] [$($places)*] [$($writes)*])
+            };
+            (@place [(o 6) $($words:tt)*] [(o 6) $($places:tt)*] [$($writes:tt)*]) => {
+                settle!(@place [$($words)*] [$($places)*] [$($writes)*])
+            };
+            (@place [(o 5) $($words:tt)*] [(o 5) $($places:tt)*] [$($writes:tt)*]) => {
+                settle!(@place [$($words)*] [$($places)*] [$($writes)*])
+            };
+            (@place [(o 4) $($words:tt)*] [(o 4) $($places:tt)*] [$($writes:tt)*]) => {
+                settle!(@place [$($words)*] [$($places)*] [$($writes)*])
+            };
+            (@place [(o 3) $($words:tt)*] [(o 3) $($places:tt)*] [$($writes:tt)*]) => {
+                settle!(@place [$($words)*] [$($places)*] [$($writes)*])
+            };
+            (@place [(o 2) $($words:tt)*] [(o 2) $($places:tt)*] [$($writes:tt)*]) => {
+                settle!(@place [$($words)*] [$($places)*] [$($writes)*])
+            };
+            (@place [(o 1) $($words:tt)*] [(o 1) $($places:tt)*] [$($writes:tt)*]) => {
+                settle!(@place [$($words)*] [$($places)*] [$($writes)*])
+            };
+            (@place [$word:tt $($words:tt)*] [$place:tt $($places:tt)*] [$($writes:tt)*]) => {{
+                let value: U256 = word!($word);
+                settle!(@place [$($words)*] [$($places)*] [$($writes)* ($place value)])
+            }};
+            (@place [] [$($places:tt)*] [$(($place:tt $value:ident))*]) => {{
+                $(settle!(@write $place $value);)*
+                // SAFETY: `fused!` checked that the stack holds the words the sequence takes
+                // and has room for those it adds, so the new top is within the stack.
+                top = unsafe { top.offset(REQ.net) };
+            }};
+            (@write (o $n:literal) $value:ident) => {
+                // SAFETY: a word the stack holds (`fused!` checked the depth).
+                unsafe { store_word(top.sub($n), $value) }
+            };
+            (@write (n $n:literal) $value:ident) => {
+                // SAFETY: within the room `fused!` checked, in the capacity reserved above.
+                unsafe { store_word(top.add($n), $value) }
+            };
+        }
+        // Runs the instructions of a fused instruction on the list of words. After `|` come
+        // the instructions that follow a memory access: each is counted and charged on its
+        // own, like the plain instruction. A jump ends the sequence.
+        macro_rules! run {
+            ([$($s:tt)*] []) => {
+                settle!([$($s)*])
+            };
+            ([$($s:tt)*] [| $($op:ident)*]) => {
+                run!([$($s)*] [$((charged $op))*])
+            };
+            ([$($s:tt)*] [(charged $op:ident) $($ops:tt)*]) => {{
+                // Counted like an instruction of its own, also when its gas runs out.
+                if COUNT {
+                    *steps += 1;
+                }
+                charge!(fused::static_gas(fused::ops::$op));
+                run!([$($s)*] [$op $($ops)*])
+            }};
+            ([$($s:tt)*] [PUSH1 $($ops:tt)*]) => { run!(@small 1 u8, [$($s)*] [$($ops)*]) };
+            ([$($s:tt)*] [PUSH2 $($ops:tt)*]) => { run!(@small 2 u16, [$($s)*] [$($ops)*]) };
+            ([$($s:tt)*] [PUSH4 $($ops:tt)*]) => { run!(@small 4 u32, [$($s)*] [$($ops)*]) };
+            (@small $n:literal $int:ty, [$($s:tt)*] [$($ops:tt)*]) => {{
+                let value = u64::from(<$int>::from_be_bytes(immediate!(1, $n)));
                 skip!($n + 1);
+                run!([(c value) $($s)*] [$($ops)*])
             }};
-            (DUP1) => { micro!(@dup 1) };
-            (DUP2) => { micro!(@dup 2) };
-            (DUP3) => { micro!(@dup 3) };
-            (DUP4) => { micro!(@dup 4) };
-            (DUP5) => { micro!(@dup 5) };
-            (DUP6) => { micro!(@dup 6) };
-            (DUP7) => { micro!(@dup 7) };
-            (@dup $n:literal) => {{
-                put!(0, at!($n));
-                pushed!();
+            ([$($s:tt)*] [PUSH20 $($ops:tt)*]) => {{
+                let value = push_value::<20>(&immediate!(1, 20));
+                skip!(21);
+                run!([value $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $($s:tt)*] [DUP1 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$a $a $($s)*] [$($ops)*])
             }};
-            (SWAP1) => { micro!(@swap 1) };
-            (SWAP2) => { micro!(@swap 2) };
-            (SWAP3) => { micro!(@swap 3) };
-            (SWAP4) => { micro!(@swap 4) };
-            (@swap $n:literal) => {{
-                // Limb by limb, as in `swap_n!`.
-                let [a, b, c, d] = at!(1).into_limbs();
-                let [e, f, g, h] = at!(1 + $n).into_limbs();
-                put!(1, U256::from_limbs([e, f, g, h]));
-                put!(1 + $n, U256::from_limbs([a, b, c, d]));
+            ([$a:tt $b:tt $($s:tt)*] [DUP2 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$b $a $b $($s)*] [$($ops)*])
             }};
-            (POP) => {{
-                drop!(1);
+            ([$a:tt $b:tt $c:tt $($s:tt)*] [DUP3 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$c $a $b $c $($s)*] [$($ops)*])
             }};
-            (ADD) => { micro!(@binary |a, b| a.wrapping_add(b)) };
-            (MUL) => { micro!(@binary |a, b| a.wrapping_mul(b)) };
-            (SUB) => { micro!(@binary |a, b| difference(a, b)) };
-            (ADDMOD) => {{
-                put!(3, at!(1).add_mod(at!(2), at!(3)));
-                drop!(2);
+            ([$a:tt $b:tt $c:tt $d:tt $($s:tt)*] [DUP4 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$d $a $b $c $d $($s)*] [$($ops)*])
             }};
-            (MULMOD) => {{
-                put!(3, ops::mulmod::mul_mod(at!(1), at!(2), at!(3)));
-                drop!(2);
+            ([$a:tt $b:tt $c:tt $d:tt $e:tt $($s:tt)*] [DUP5 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$e $a $b $c $d $e $($s)*] [$($ops)*])
             }};
-            (NOT) => {{
-                put!(1, !at!(1));
+            ([$a:tt $b:tt $c:tt $d:tt $e:tt $f:tt $($s:tt)*] [DUP6 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$f $a $b $c $d $e $f $($s)*] [$($ops)*])
             }};
-            (CALLDATALOAD) => {{
-                put!(1, calldata_word(&call.data.0, at!(1)));
+            ([$a:tt $b:tt $c:tt $d:tt $e:tt $f:tt $g:tt $($s:tt)*] [DUP7 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$g $a $b $c $d $e $f $g $($s)*] [$($ops)*])
             }};
-            (AND) => { micro!(@binary |a, b| a & b) };
-            (LT) => { micro!(@binary |a, b| flag(less(a, b))) };
-            (GT) => { micro!(@binary |a, b| flag(less(b, a))) };
-            (SLT) => { micro!(@binary |a, b| flag(less(signed(a), signed(b)))) };
-            (EQ) => {{
-                put!(2, flag(equal!(1, 2)));
-                drop!(1);
+            ([$a:tt $b:tt $($s:tt)*] [SWAP1 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$b $a $($s)*] [$($ops)*])
             }};
-            (SHL) => { micro!(@binary |shift, value| value << shift) };
-            (SHR) => { micro!(@binary |shift, value| value >> shift) };
-            (@binary |$a:ident, $b:ident| $result:expr) => {{
-                let ($a, $b) = (at!(1), at!(2));
-                put!(2, $result);
-                drop!(1);
+            ([$a:tt $b:tt $c:tt $($s:tt)*] [SWAP2 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$c $b $a $($s)*] [$($ops)*])
             }};
-            (ISZERO) => {{
-                put!(1, flag(zero!(1)));
+            ([$a:tt $b:tt $c:tt $d:tt $($s:tt)*] [SWAP3 $($ops:tt)*]) => {{
                 skip!(1);
+                run!([$d $b $c $a $($s)*] [$($ops)*])
             }};
-            (MLOAD) => {{
-                let offset = memory_range!(at!(1), 32);
+            ([$a:tt $b:tt $c:tt $d:tt $e:tt $($s:tt)*] [SWAP4 $($ops:tt)*]) => {{
+                skip!(1);
+                run!([$e $b $c $d $a $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $($s:tt)*] [POP $($ops:tt)*]) => {{
+                skip!(1);
+                run!([$($s)*] [$($ops)*])
+            }};
+            ([$($s:tt)*] [ADD $($ops:tt)*]) => {
+                run!(@binary |a, b| a.wrapping_add(b), [$($s)*] [$($ops)*])
+            };
+            ([$($s:tt)*] [MUL $($ops:tt)*]) => {
+                run!(@binary |a, b| a.wrapping_mul(b), [$($s)*] [$($ops)*])
+            };
+            ([$($s:tt)*] [SUB $($ops:tt)*]) => {
+                run!(@binary |a, b| difference(a, b), [$($s)*] [$($ops)*])
+            };
+            ([$($s:tt)*] [AND $($ops:tt)*]) => {
+                run!(@binary |a, b| a & b, [$($s)*] [$($ops)*])
+            };
+            ([$($s:tt)*] [LT $($ops:tt)*]) => {
+                run!(@compare |a, b| less(a, b), [$($s)*] [$($ops)*])
+            };
+            ([$($s:tt)*] [GT $($ops:tt)*]) => {
+                run!(@compare |a, b| less(b, a), [$($s)*] [$($ops)*])
+            };
+            ([$($s:tt)*] [SLT $($ops:tt)*]) => {
+                run!(@compare |a, b| less(signed(a), signed(b)), [$($s)*] [$($ops)*])
+            };
+            (@compare |$x:ident, $y:ident| $result:expr, [$a:tt $b:tt $($s:tt)*] [$($ops:tt)*]) => {{
+                let ($x, $y) = (word!($a), word!($b));
+                let value: bool = $result;
+                skip!(1);
+                run!([(f value) $($s)*] [$($ops)*])
+            }};
+            ([$($s:tt)*] [SHL $($ops:tt)*]) => {
+                run!(@binary |shift, value| value << shift, [$($s)*] [$($ops)*])
+            };
+            ([$($s:tt)*] [SHR $($ops:tt)*]) => {
+                run!(@binary |shift, value| value >> shift, [$($s)*] [$($ops)*])
+            };
+            (@binary |$x:ident, $y:ident| $result:expr, [$a:tt $b:tt $($s:tt)*] [$($ops:tt)*]) => {{
+                let ($x, $y) = (word!($a), word!($b));
+                let value: U256 = $result;
+                skip!(1);
+                run!([value $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $b:tt $($s:tt)*] [EQ $($ops:tt)*]) => {{
+                let value: bool = equal_words!($a, $b);
+                skip!(1);
+                run!([(f value) $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $($s:tt)*] [ISZERO $($ops:tt)*]) => {{
+                let value: bool = zero_word!($a);
+                skip!(1);
+                run!([(f value) $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $($s:tt)*] [NOT $($ops:tt)*]) => {{
+                let value = !word!($a);
+                skip!(1);
+                run!([value $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $b:tt $c:tt $($s:tt)*] [ADDMOD $($ops:tt)*]) => {{
+                let value = word!($a).add_mod(word!($b), word!($c));
+                skip!(1);
+                run!([value $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $b:tt $c:tt $($s:tt)*] [MULMOD $($ops:tt)*]) => {{
+                let value = ops::mulmod::mul_mod(word!($a), word!($b), word!($c));
+                skip!(1);
+                run!([value $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $($s:tt)*] [CALLDATALOAD $($ops:tt)*]) => {{
+                let value = calldata_word(&call.data.0, word!($a));
+                skip!(1);
+                run!([value $($s)*] [$($ops)*])
+            }};
+            ([$a:tt $($s:tt)*] [MLOAD $($ops:tt)*]) => {{
+                let offset = memory_range!(word!($a), 32);
                 expand!(offset, 32);
                 let mut bytes = [0u8; 32];
                 bytes.copy_from_slice(&memory[offset..offset + 32]);
-                put!(1, U256::from_be_bytes(bytes));
+                let value = U256::from_be_bytes(bytes);
                 skip!(1);
+                run!([value $($s)*] [$($ops)*])
             }};
-            (MSTORE) => {{
-                let offset = memory_range!(at!(1), 32);
+            ([$a:tt $b:tt $($s:tt)*] [MSTORE $($ops:tt)*]) => {{
+                let offset = memory_range!(word!($a), 32);
                 expand!(offset, 32);
-                memory[offset..offset + 32].copy_from_slice(&at!(2).to_be_bytes::<32>());
-                drop!(2);
+                memory[offset..offset + 32].copy_from_slice(&word!($b).to_be_bytes::<32>());
                 skip!(1);
+                run!([$($s)*] [$($ops)*])
             }};
-            (JUMP) => {{
-                drop!(1);
-                land!(jump_target!(at!(0)));
+            // The jumps: the words they take are read, the rest settled, then the jump made.
+            // A destination pushed in the same sequence is a constant of the code, and a
+            // condition computed in it decides the jump directly.
+            ([(c $dst:ident) $($s:tt)*] [JUMP |]) => {{
+                settle!([$($s)*]);
+                land!(destination!((c $dst)));
             }};
-        }
-        // The instructions of a fused instruction whose gas `fused!` charged. A jump to a
-        // PUSH2's data takes the destination from the code, and a comparison before a
-        // conditional jump decides it directly; neither goes through the stack.
-        macro_rules! seq {
-            () => {};
-            (PUSH2, JUMP) => {{
-                land!(jumpdest!(target!(1)));
+            ([$dst:tt $($s:tt)*] [JUMP |]) => {{
+                let dst: U256 = word!($dst);
+                settle!([$($s)*]);
+                land!(destination!(dst));
             }};
-            (PUSH2, JUMPI) => {{
-                drop!(1);
-                if zero!(0) {
-                    skip!(4);
-                } else {
-                    land!(jumpdest!(target!(1)));
-                }
-            }};
-            (ISZERO, PUSH2, JUMPI) => {{
-                drop!(1);
-                if zero!(0) {
-                    land!(jumpdest!(target!(2)));
-                } else {
-                    skip!(5);
-                }
-            }};
-            (EQ, PUSH2, JUMPI) => {{
-                let taken = equal!(1, 2);
-                drop!(2);
+            ([(c $dst:ident) $cond:tt $($s:tt)*] [JUMPI |]) => {{
+                let taken = !zero_word!($cond);
+                settle!([$($s)*]);
                 if taken {
-                    land!(jumpdest!(target!(2)));
+                    land!(destination!((c $dst)));
                 } else {
-                    skip!(5);
+                    skip!(1);
                 }
-            }};
-            (LT, PUSH2, JUMPI) => { seq!(@compare 2, |a, b| less(a, b)) };
-            (GT, PUSH2, JUMPI) => { seq!(@compare 2, |a, b| less(b, a)) };
-            (SLT, PUSH2, JUMPI) => { seq!(@compare 2, |a, b| less(signed(a), signed(b))) };
-            (LT, ISZERO, PUSH2, JUMPI) => { seq!(@compare 3, |a, b| !less(a, b)) };
-            (GT, ISZERO, PUSH2, JUMPI) => { seq!(@compare 3, |a, b| !less(b, a)) };
-            (SLT, ISZERO, PUSH2, JUMPI) => {
-                seq!(@compare 3, |a, b| !less(signed(a), signed(b)))
-            };
-            // Compares the top two words and jumps to the PUSH2 data at `pc + $at` if `$taken`.
-            (@compare $at:literal, |$a:ident, $b:ident| $taken:expr) => {{
-                let ($a, $b) = (at!(1), at!(2));
-                drop!(2);
-                if $taken {
-                    land!(jumpdest!(target!($at)));
-                } else {
-                    skip!($at + 3);
-                }
-            }};
-            // A function selector compared with the top word, which stays on the stack.
-            (DUP1, PUSH4, EQ, PUSH2, JUMPI) => {{
-                let selector = u64::from(u32::from_be_bytes(immediate!(2, 4)));
-                let [low, a, b, c] = limbs!(1);
-                if low == selector && (a | b | c) == 0 {
-                    land!(jumpdest!(target!(8)));
-                } else {
-                    skip!(11);
-                }
-            }};
-            (DUP1, PUSH4, GT, PUSH2, JUMPI) => {{
-                let selector = u64::from(u32::from_be_bytes(immediate!(2, 4)));
-                let [low, a, b, c] = limbs!(1);
-                if selector > low && (a | b | c) == 0 {
-                    land!(jumpdest!(target!(8)));
-                } else {
-                    skip!(11);
-                }
-            }};
-            ($op:ident $(, $rest:ident)*) => {{
-                micro!($op);
-                seq!($($rest),*);
-            }};
-        }
-        // The instructions of a fused instruction after its memory access.
-        macro_rules! rest {
-            ($($op:ident),*) => {{
-                $(
-                    // Counted like an instruction of its own, also when its gas runs out.
-                    if COUNT {
-                        *steps += 1;
-                    }
-                    charge!(fused::static_gas(fused::ops::$op));
-                    micro!($op);
-                )*
             }};
         }
         // Defines `fused_op!`, which expands to the body of the fused instruction whose opcode
@@ -2061,8 +2181,10 @@ impl Evm {
                                 &[$(fused::ops::$rest),*],
                             );
                             fused!(REQ);
-                            seq!($($first),*);
-                            rest!($($rest),*);
+                            run!(
+                                [(o 1) (o 2) (o 3) (o 4) (o 5) (o 6) (o 7) (o 8)]
+                                [$($first)* | $($rest)*]
+                            );
                         }};
                     )*
                 }
