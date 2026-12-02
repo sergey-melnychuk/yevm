@@ -8,7 +8,7 @@ use alloy_consensus::{Transaction, transaction::Recovered};
 use alloy_eips::{
     eip2718::Typed2718, eip4844::VERSIONED_HASH_VERSION_KZG, eip7002::SYSTEM_ADDRESS,
 };
-use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use evm2::{
     AnyError, BaseEvmTypes, DatabaseError, EvmFeatures, ExecutedTx, Inspector, Precompiles, SpecId,
     TxResult, TxResultWithState,
@@ -117,8 +117,6 @@ pub struct YevmEvm<'a> {
     db: CacheDB<Box<dyn DynDatabase + 'a>>,
     /// yevm's journal, cleared and reused by every transaction to keep its allocations.
     cache: Cache,
-    /// The accounts a transaction loaded with their original info, reused like `cache`.
-    originals: AddressMap<Option<AccountInfo>>,
     /// An account's changed storage while [`Self::commit_in_place`] commits it, reused to keep
     /// its allocation.
     storage: StorageOverlay,
@@ -187,7 +185,6 @@ impl<'a> YevmEvm<'a> {
         Self {
             db: CacheDB::new(Box::new(db)),
             cache,
-            originals: AddressMap::default(),
             storage: StorageOverlay::default(),
             frames: CallStack::default(),
             env,
@@ -328,12 +325,6 @@ impl<'a> YevmEvm<'a> {
     ) -> Result<TxResult<BaseEvmTypes>, HandlerError> {
         let cache = &mut self.cache;
         cache.clear();
-        // Like the journal's maps: cut back after a transaction that used little of it.
-        let cut = cut_back(self.originals.len(), self.originals.capacity());
-        self.originals.clear();
-        if let Some(capacity) = cut {
-            self.originals.shrink_to(capacity);
-        }
         if let Some(Sender {
             address,
             info,
@@ -358,9 +349,8 @@ impl<'a> YevmEvm<'a> {
                 // Loaded with the credit, which is a change from `info`.
                 cache.mark_changed(&sender);
             }
-            self.originals.insert(address, info);
         }
-        let mut state = DbState::new(cache, &mut self.db, &mut self.originals);
+        let mut state = DbState::new(cache, &mut self.db);
         executor.callstack = std::mem::take(&mut self.frames);
         // `DbState` never misses, so the executor completes without suspending.
         let outcome = poll_once(executor.run(tx, head, &mut state, &NoChain));
@@ -415,8 +405,7 @@ impl<'a> YevmEvm<'a> {
         let mut pending_state = PendingState::default();
         for (acc, account, storage) in self.cache.entries() {
             let address = convert::address(acc);
-            let (original, current) =
-                account_change(&mut self.originals, &mut self.db, &address, account)?;
+            let (original, current) = account_change(&mut self.db, &address, account)?;
             let has_current = current.is_some();
             pending_state.insert_account(address, original, current);
             if has_current {
@@ -446,8 +435,7 @@ impl<'a> YevmEvm<'a> {
         let mut listed = std::collections::HashSet::new();
         for (acc, account, storage) in self.cache.entries() {
             let address = convert::address(acc);
-            let (original, current) =
-                account_change(&mut self.originals, &mut self.db, &address, account)?;
+            let (original, current) = account_change(&mut self.db, &address, account)?;
             let written: Vec<_> = storage
                 .iter()
                 .filter(|(key, slot)| {
@@ -520,10 +508,8 @@ impl<'a> YevmEvm<'a> {
                 continue;
             }
             let address = convert::address(acc);
-            let original = match self.originals.remove(&address) {
-                Some(original) => original,
-                None => self.db.get_account(&address)?,
-            };
+            // What it was before the transaction: the overlay has it, from when it was loaded.
+            let original = self.db.get_account(&address)?;
             // A write may have changed nothing, or have been reverted: skip those without
             // building their info (`changes.is_changed()` below would be false for them).
             if !created.contains(acc)
@@ -743,17 +729,13 @@ impl<'a> YevmEvm<'a> {
 }
 
 /// Returns an account's info before and after the last execution, taking the original from
-/// `originals`, where the execution recorded the accounts it loaded.
+/// the overlay, which the transaction has not been committed to.
 fn account_change(
-    originals: &mut AddressMap<Option<AccountInfo>>,
     db: &mut CacheDB<Box<dyn DynDatabase + '_>>,
     address: &Address,
     account: &Account,
 ) -> Result<(Option<AccountInfo>, Option<AccountInfo>), DatabaseError> {
-    let original = match originals.remove(address) {
-        Some(original) => original,
-        None => db.get_account(address)?,
-    };
+    let original = db.get_account(address)?;
     let current = convert::account_info(account, original.as_ref());
     Ok((original, current))
 }

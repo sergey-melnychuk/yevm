@@ -6,11 +6,11 @@
 //! and records what was read for the transaction's pending state.
 
 use super::convert::{self, int, int_b256};
-use alloy_primitives::{U256, map::AddressMap};
+use alloy_primitives::U256;
 use core::cell::RefCell;
 use evm2::{
     DatabaseError,
-    evm::{AccountInfo, DynDatabase},
+    evm::{AccountInfo, CacheDB, DynDatabase},
 };
 use std::sync::Arc;
 use yevm_core::{
@@ -24,30 +24,26 @@ use yevm_core::{
 };
 use yevm_misc::buf::Buf;
 
-/// yevm's journal ([`Cache`]) over a database, loading misses on demand.
+/// The overlay of the block's state so far over the database: what the transactions before
+/// this one committed, and what has been read.
+pub(crate) type Overlay<'a> = CacheDB<Box<dyn DynDatabase + 'a>>;
+
+/// yevm's journal ([`Cache`]) over the overlay, loading misses on demand.
 pub(crate) struct DbState<'s, 'a> {
     cache: &'s mut Cache,
     /// In a cell for [`State::head`], the only read yevm makes through `&self`.
-    db: RefCell<&'s mut (dyn DynDatabase + 'a)>,
-    /// Account info of every account loaded, as it was when loaded (the transaction start).
-    originals: &'s mut AddressMap<Option<AccountInfo>>,
+    db: RefCell<&'s mut Overlay<'a>>,
     /// The first database error. Execution continues on empty values; the caller discards its
     /// result when this is set.
     error: RefCell<Option<DatabaseError>>,
 }
 
 impl<'s, 'a> DbState<'s, 'a> {
-    /// Creates a state over `cache` and `db` that records loaded accounts in `originals`, which
-    /// must be empty.
-    pub(crate) fn new(
-        cache: &'s mut Cache,
-        db: &'s mut (dyn DynDatabase + 'a),
-        originals: &'s mut AddressMap<Option<AccountInfo>>,
-    ) -> Self {
+    /// Creates a state over `cache` and `db`.
+    pub(crate) fn new(cache: &'s mut Cache, db: &'s mut Overlay<'a>) -> Self {
         Self {
             cache,
             db: RefCell::new(db),
-            originals,
             error: RefCell::new(None),
         }
     }
@@ -73,7 +69,7 @@ impl<'s, 'a> DbState<'s, 'a> {
             let Self {
                 cache, db, error, ..
             } = self;
-            let mut load = || load_storage(*db.get_mut(), error, acc, key);
+            let mut load = || load_storage(db.get_mut(), error, acc, key);
             if let Some(value) = read(cache, &mut load) {
                 return Some(value);
             }
@@ -87,36 +83,28 @@ impl<'s, 'a> DbState<'s, 'a> {
         if self.cache.account(acc).is_some() {
             return;
         }
-        let account = load(*self.db.get_mut(), self.originals, &self.error, acc);
+        let account = load(self.db.get_mut(), &self.error, acc);
         self.cache.merge(acc, account);
     }
 
     /// Loads a storage slot that is not in the journal.
     fn load_slot(&mut self, acc: &Acc, key: &Int) -> Slot {
         self.ensure_account(acc);
-        let value = load_storage(*self.db.get_mut(), &self.error, acc, key);
+        let value = load_storage(self.db.get_mut(), &self.error, acc, key);
         self.cache.insert_slot(acc, key, value)
     }
 }
 
-/// Reads an account for the journal, recording its info in `originals` and a failure in `error`
-/// (reading the account as empty).
-fn load(
-    db: &mut (dyn DynDatabase + '_),
-    originals: &mut AddressMap<Option<AccountInfo>>,
-    error: &RefCell<Option<DatabaseError>>,
-    acc: &Acc,
-) -> Account {
+/// Reads an account for the journal, recording a failure in `error` (and reading the account
+/// as empty). What the account was before the transaction stays in the overlay, where the
+/// commit finds it for the accounts the transaction changed.
+fn load(db: &mut Overlay<'_>, error: &RefCell<Option<DatabaseError>>, acc: &Acc) -> Account {
     let address = convert::address(acc);
     match load_account(db, &address) {
-        Ok(info) => {
-            let account = convert::account(
-                info.as_ref(),
-                info.as_ref().and_then(|info| info.code.as_ref()),
-            );
-            originals.entry(address).or_insert(info);
-            account
-        }
+        Ok(info) => convert::account(
+            info.as_ref(),
+            info.as_ref().and_then(|info| info.code.as_ref()),
+        ),
         Err(failure) => {
             error.borrow_mut().get_or_insert(failure);
             Account::default()
@@ -126,7 +114,7 @@ fn load(
 
 /// Reads a storage slot, recording a failure in `error` and reading it as zero.
 fn load_storage(
-    db: &mut (dyn DynDatabase + '_),
+    db: &mut Overlay<'_>,
     error: &RefCell<Option<DatabaseError>>,
     acc: &Acc,
     key: &Int,
@@ -142,7 +130,7 @@ fn load_storage(
 
 /// Reads account info with its code loaded.
 pub(crate) fn load_account(
-    db: &mut (dyn DynDatabase + '_),
+    db: &mut Overlay<'_>,
     address: &alloy_primitives::Address,
 ) -> Result<Option<AccountInfo>, DatabaseError> {
     let Some(mut info) = db.get_account(address)? else {
@@ -192,7 +180,7 @@ impl State for DbState<'_, '_> {
             let Self {
                 cache, db, error, ..
             } = self;
-            let load = || load_storage(*db.get_mut(), error, acc, key);
+            let load = || load_storage(db.get_mut(), error, acc, key);
             if let Some(stored) = cache.store_warm_if_or_load(acc, key, val, load, &mut accept) {
                 return Some(stored);
             }
@@ -218,35 +206,18 @@ impl State for DbState<'_, '_> {
     }
 
     fn inc_nonce(&mut self, acc: &Acc, nonce: Int) -> Int {
-        let Self {
-            cache,
-            db,
-            originals,
-            error,
-        } = self;
-        cache.inc_nonce_or_load(acc, nonce, || load(*db.get_mut(), originals, error, acc))
+        let Self { cache, db, error } = self;
+        cache.inc_nonce_or_load(acc, nonce, || load(db.get_mut(), error, acc))
     }
 
     fn set_value(&mut self, acc: &Acc, value: Int) -> Int {
-        let Self {
-            cache,
-            db,
-            originals,
-            error,
-        } = self;
-        cache.set_value_or_load(acc, value, || load(*db.get_mut(), originals, error, acc))
+        let Self { cache, db, error } = self;
+        cache.set_value_or_load(acc, value, || load(db.get_mut(), error, acc))
     }
 
     fn set_code(&mut self, acc: &Acc, code: Code, hash: Int) -> Int {
-        let Self {
-            cache,
-            db,
-            originals,
-            error,
-        } = self;
-        cache.set_code_or_load(acc, code, hash, || {
-            load(*db.get_mut(), originals, error, acc)
-        })
+        let Self { cache, db, error } = self;
+        cache.set_code_or_load(acc, code, hash, || load(db.get_mut(), error, acc))
     }
 
     fn set_auth(&mut self, src: &Acc, dst: &Acc) {
@@ -448,20 +419,17 @@ impl State for DbState<'_, '_> {
     }
 
     fn jump_table(&mut self, hash: &Int, code: &[u8]) -> Arc<JumpTable> {
-        let Self {
-            cache, originals, ..
-        } = self;
+        let Self { cache, db, .. } = self;
         cache.jump_table_with(hash, || {
-            // reth stores legacy code with its jump table, and the `Bytecode` read with an
-            // account keeps it: take the table of the code loaded in this transaction instead of
-            // analysing the code again. Otherwise (code first loaded by an earlier transaction of
-            // the block, or init code) analyse it with evm2's SIMD analysis.
-            let hash = convert::b256(hash);
-            let stored = originals
-                .values()
-                .flatten()
-                .filter(|info| info.code_hash == hash)
-                .find_map(|info| info.code.as_ref())
+            // reth stores legacy code with its jump table, and the overlay keeps the `Bytecode`
+            // read with an account: take the table of code that was loaded instead of analysing
+            // the code again. Otherwise (code deployed by this transaction) analyse it with
+            // evm2's SIMD analysis.
+            let stored = db
+                .get_mut()
+                .cache
+                .contracts
+                .get(&convert::b256(hash))
                 .filter(|bytecode| bytecode.original_byte_slice().len() == code.len())
                 .and_then(|bytecode| bytecode.legacy_jump_table());
             match stored {
