@@ -337,6 +337,16 @@ impl CallStack {
         self.frames.truncate(depth.max(self.live));
     }
 
+    /// The header the frames of a transaction over `head` share: the one the frames kept
+    /// built hold, if it is that header (as for the next transaction of a block), so that they
+    /// keep theirs; a copy of `head` otherwise.
+    fn head(&self, head: &Head) -> Arc<Head> {
+        match self.frames.first() {
+            Some(frame) if *frame.evm.head == *head => frame.evm.head.clone(),
+            _ => Arc::new(head.clone()),
+        }
+    }
+
     /// Ends the innermost live frame; it stays built.
     fn pop(&mut self) {
         self.live = self.live.saturating_sub(1);
@@ -924,8 +934,9 @@ impl Executor {
             None
         };
 
-        // One copy of the header for all frames of the transaction.
-        let frame_head = Arc::new(head.clone());
+        // One copy of the header for all frames of the transaction, and of the block's other
+        // transactions where the call stack is kept from one to the next.
+        let frame_head = self.callstack.head(head);
 
         // prepare() takes a checkpoint to be able to revert,
         // so all state mutations must come AFTER that to be included.
