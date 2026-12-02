@@ -439,6 +439,10 @@ impl State for DbState<'_, '_> {
         self.cache.call_target(acc)
     }
 
+    fn expect_code(&mut self, hash: &Int) {
+        self.cache.expect_code(hash);
+    }
+
     fn jump_table(&mut self, hash: &Int, code: &[u8]) -> Arc<JumpTable> {
         let Self {
             cache, originals, ..

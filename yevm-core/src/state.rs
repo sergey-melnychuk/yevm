@@ -313,4 +313,9 @@ pub trait State {
     fn jump_table(&mut self, _hash: &Int, code: &[u8]) -> Arc<JumpTable> {
         Arc::new(JumpTable::new(code))
     }
+
+    /// Tells the state that a frame is about to run the code whose hash is `hash`, a little
+    /// before [`Self::jump_table`] asks for its table: a state that caches tables can start
+    /// loading that one into the processor's cache.
+    fn expect_code(&mut self, _hash: &Int) {}
 }

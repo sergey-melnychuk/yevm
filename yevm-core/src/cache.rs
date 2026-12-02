@@ -6,7 +6,7 @@ use crate::{
     call::Head,
     chain::Fetched,
     evm::JumpTable,
-    misc::is_precompile,
+    misc::{is_precompile, prefetch},
     state::{Account, CallTarget, Code, State},
     trace::{Event, Target, Trace, filter},
 };
@@ -135,27 +135,55 @@ pub struct Cache {
 /// run recently finds its table with one comparison, without hashing the hash and probing
 /// [`Cache::jump_tables`]. Entries are keyed by the full hash, like the map, so a hit is always
 /// the right table; colliding hashes only miss. The array's length is a power of two.
-struct RecentTables(Box<[Option<RecentTable>]>);
+struct RecentTables(Box<[RecentTable]>);
 
-/// A code hash with its jump table.
-type RecentTable = (Int, Arc<JumpTable>);
+/// A code hash with its jump table, or an empty slot, on a cache line of its own: a lookup
+/// reads one line, where slots laid end to end would often lie across two.
+#[derive(Clone, Default)]
+#[repr(align(64))]
+struct RecentTable(Option<(Int, Arc<JumpTable>)>);
 
+// A frame's first reads are of memory that is rarely in the processor's cache: the slot here,
+// then the table it points to, then the code the table holds, each found only through the one
+// before. A call starts on them ahead of the frame, one step each time it has the address of
+// the next ([`RecentTables::prefetch`] when the instruction looks the callee up,
+// [`RecentTables::expect`] when the executor takes the call, [`JumpTable::prefetch`] when the
+// frame gets its table), so that they load during the work in between instead of holding up
+// the frame one after another.
 impl RecentTables {
     /// The slots a cache starts with; [`Cache::recent_tables`] sets more.
     const SLOTS: usize = 256;
     /// The most slots: the two bytes of the hash that index them tell this many apart.
     const MOST: usize = 1 << 16;
 
+    fn new(slots: usize) -> Self {
+        Self(vec![RecentTable::default(); slots].into_boxed_slice())
+    }
+
     /// A code hash is a keccak hash, whose bytes are already uniformly distributed.
     fn slot(&self, hash: &Int) -> usize {
         let hash = hash.as_ref();
         usize::from(u16::from_be_bytes([hash[30], hash[31]])) & (self.0.len() - 1)
     }
+
+    /// Starts loading the slot of `hash`.
+    fn prefetch(&self, hash: &Int) {
+        prefetch(&raw const self.0[self.slot(hash)]);
+    }
+
+    /// Starts loading the table of the code whose hash is `hash`, if its slot has it.
+    fn expect(&self, hash: &Int) {
+        if let Some((recent, table)) = &self.0[self.slot(hash)].0
+            && recent == hash
+        {
+            prefetch(Arc::as_ptr(table));
+        }
+    }
 }
 
 impl Default for RecentTables {
     fn default() -> Self {
-        Self(vec![None; Self::SLOTS].into_boxed_slice())
+        Self::new(Self::SLOTS)
     }
 }
 
@@ -174,7 +202,7 @@ impl Cache {
         analyse: impl FnOnce() -> JumpTable,
     ) -> Arc<JumpTable> {
         let index = self.recent_tables.slot(hash);
-        let slot = &mut self.recent_tables.0[index];
+        let slot = &mut self.recent_tables.0[index].0;
         if let Some((recent, table)) = slot
             && recent == hash
         {
@@ -182,6 +210,7 @@ impl Cache {
                 *table = Arc::new(table.fused());
                 self.jump_tables.insert(*hash, table.clone());
             }
+            table.prefetch();
             return table.clone();
         }
         let table = match self.jump_tables.get_mut(hash) {
@@ -197,6 +226,7 @@ impl Cache {
                 table
             }
         };
+        table.prefetch();
         *slot = Some((*hash, table.clone()));
         table
     }
@@ -208,7 +238,7 @@ impl Cache {
     pub fn recent_tables(&mut self, slots: usize) {
         let slots = slots.clamp(1, RecentTables::MOST).next_power_of_two();
         if slots != self.recent_tables.0.len() {
-            self.recent_tables = RecentTables(vec![None; slots].into_boxed_slice());
+            self.recent_tables = RecentTables::new(slots);
         }
     }
 
@@ -1295,6 +1325,10 @@ impl State for Cache {
 
     fn call_target(&mut self, acc: &Acc) -> Option<CallTarget> {
         let account = &self.accounts.get(acc)?.account;
+        if !account.code.0.is_empty() {
+            // The call's frame will look its jump table up there.
+            self.recent_tables.prefetch(&account.code.1);
+        }
         Some(CallTarget {
             // Precompiles are warm from the start of every transaction (EIP-2929).
             cold: !is_precompile(acc) && !self.warm_accs.contains(acc),
@@ -1305,6 +1339,10 @@ impl State for Cache {
 
     fn jump_table(&mut self, hash: &Int, code: &[u8]) -> Arc<JumpTable> {
         self.jump_table_with(hash, || JumpTable::new(code))
+    }
+
+    fn expect_code(&mut self, hash: &Int) {
+        self.recent_tables.expect(hash);
     }
 }
 

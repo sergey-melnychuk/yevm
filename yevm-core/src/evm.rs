@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use yevm_base::math::{U256, lift};
 
 use crate::{
-    Acc, Call, Int, Result, ops,
+    Acc, Call, Int, Result,
+    misc::prefetch,
+    ops,
     state::{Code, State},
 };
 
@@ -2835,6 +2837,13 @@ impl JumpTable {
             fused: true,
             landed: AtomicU32::new(0),
         }
+    }
+
+    /// Starts loading the start of the table's copy of the code, which a frame reads first.
+    pub fn prefetch(&self) {
+        let code = self.padded.as_ptr();
+        prefetch(code);
+        prefetch(code.wrapping_add(64));
     }
 
     /// Whether the instruction sequences of the code are fused.

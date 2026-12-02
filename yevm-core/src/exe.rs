@@ -1174,6 +1174,11 @@ impl Executor {
                     }
                     let new_account = std::mem::take(&mut this.evm.new_account_charged);
                     let callee_code = this.evm.callee_code.take();
+                    if let Some((code, hash)) = &callee_code
+                        && !code.is_empty()
+                    {
+                        state.expect_code(hash);
+                    }
                     this.evm.apply(state);
                     let call_to_is_precompile =
                         call.to.map(|to| is_precompile(&to)).unwrap_or_default();

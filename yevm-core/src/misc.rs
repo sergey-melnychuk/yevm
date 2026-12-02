@@ -1,6 +1,30 @@
 use yevm_base::{Acc, Int};
 use yevm_misc::keccak256;
 
+/// Asks the processor to start loading the cache line at `ptr`: for memory that a later step
+/// reads first, so that it arrives while the work before that step goes on. A hint, which does
+/// nothing on processors this has no instruction for; `ptr` need not be valid to read.
+#[inline(always)]
+pub(crate) fn prefetch<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch faults on no address, and x86-64 always has the instruction.
+    unsafe {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch faults on no address, and changes neither memory nor flags.
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
 pub fn is_precompile(addr: &Acc) -> bool {
     let id = addr.as_u64();
     addr.as_ref()[..12].iter().all(|&b| b == 0) && ((1u64..=0x11).contains(&id) || id == 0x100)
