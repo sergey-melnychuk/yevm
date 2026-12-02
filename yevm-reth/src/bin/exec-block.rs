@@ -6,16 +6,29 @@
 //! must be within the node's retained history. Each engine runs twice: the first pass reads
 //! mostly cold pages, the second pass reads pages the first one loaded.
 //!
-//! Given a range `<block>..<last>` (inclusive), it executes every block in it the same way,
-//! prints one line per block and sums the warm runs: total time, time in state reads, the rest,
-//! and gas per second for each engine, and whether the receipts agree. A range also runs evm2
-//! without reth's shared precompile result cache ("evm2-nc"), with which evm2's warm run would
-//! otherwise reuse the precompile outputs of its first run. `EXEC_BLOCK_PASSES=<n>` runs each
-//! engine n times per block instead of twice and keeps each engine's fastest run.
+//! Given a range `<block>..<last>` (inclusive), it executes every block in it with three engines:
+//! evm2 as reth runs it, evm2 without reth's shared precompile result cache ("evm2-nc"), and
+//! yevm. It prints one line per block, sums each engine's time (total, in state reads, and the
+//! rest) and says whether the receipts and post-states agree.
+//!
+//! Two figures come out of a range, and they answer different questions:
+//!
+//! - **First runs:** each engine's first execution of each block, which is the only one a node
+//!   makes. Nothing an engine keeps (yevm's fused code, evm2's precompile results) comes from an
+//!   earlier run of the same block, only from the blocks before it in the range. evm2-nc runs
+//!   first on every block and takes the storage reads nobody made before it: on a history state
+//!   those cost hundreds of milliseconds against tens for the execution, and not all of that
+//!   lands inside the timed reads. evm2 and yevm follow it, in an order that alternates from
+//!   block to block. `EXEC_BLOCK_PASSES=1` runs nothing else.
+//! - **Fastest runs:** each engine's fastest of `EXEC_BLOCK_PASSES` runs of a block (two unless
+//!   set), the one least disturbed by other work on the machine. It is the quieter figure, and
+//!   it flatters whatever an engine caches: a later run of a block finds yevm's code fused and
+//!   evm2's precompile results cached (which is what evm2-nc is there to show).
+//!
 //! `EXEC_BLOCK_WARMUP=<n>` first executes the n blocks before the range once with every engine,
-//! untimed: a node has executed them, and the engines keep what they learned from the code those
-//! blocks ran (yevm fuses the instructions of code that has run enough, evm2 keeps precompile
-//! results).
+//! untimed, for the state of a node that has been running: the engines keep what they learned
+//! from the code those blocks ran. Without it, a range starts as a node does after a restart.
+//! Either way the KZG trusted setup is loaded before the first block, for both engines.
 //!
 //! Usage:
 //!   cargo run --release -p yevm-reth --bin exec-block -- <datadir> <block>[..<last>] [top]
@@ -32,7 +45,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, U256, hex};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, Database},
@@ -138,6 +151,13 @@ struct Run {
     post: PostState,
 }
 
+impl Run {
+    /// The time outside state reads.
+    fn outside(&self) -> Duration {
+        self.time.saturating_sub(self.reads.time)
+    }
+}
+
 /// The state a block leaves, as an engine reports it: each account whose info or storage it
 /// changed, with its balance, nonce and code hash (`None` once it no longer exists), whether it
 /// was destroyed, and the final values of its changed slots, sorted. Receipts alone would miss a
@@ -226,7 +246,7 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-/// One engine's time over a range of blocks, summed over each block's warm run.
+/// One engine's time over a range of blocks, summed over one run of each block.
 #[derive(Default)]
 struct Totals {
     time: Duration,
@@ -280,9 +300,87 @@ impl EvmFactory for Uncached {
 /// evm2 without that cache, and yevm (which has none).
 const ENGINES: [&str; 3] = ["evm2", "evm2-nc", "yevm"];
 
-/// Executes blocks `from..=to`, each with every engine twice (or `EXEC_BLOCK_PASSES` times) on
-/// the same pre-block state, and sums each engine's fastest run outside reads. Which engine goes
-/// first rotates from block to block, so none gets the pages another loaded more often.
+/// Loads what each engine loads when a block first verifies a KZG proof: for evm2 the trusted
+/// setup with c-kzg's tables, two seconds or more; for yevm two fixed points. A node has them
+/// long before the blocks a range replays; here they would be charged to whichever block first
+/// needs them.
+fn load_kzg() -> eyre::Result<()> {
+    yevm_core::pre::warm_up();
+    // c-kzg's `verify_kzg_proof_case_correct_proof_4_4`.
+    let commitment = hex!(
+        "8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7"
+    );
+    let z = hex!("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000");
+    let y = hex!("1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9");
+    let proof = hex!(
+        "a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c"
+    );
+    evm2::precompiles::crypto()
+        .verify_kzg_proof(&z, &y, &commitment, &proof)
+        .map_err(|halt| eyre::eyre!("evm2 rejects a valid KZG proof: {halt:?}"))
+}
+
+/// What a range prints for one choice of runs (each engine's first, or its fastest).
+#[derive(Default)]
+struct Summary {
+    totals: [Totals; 3],
+    /// yevm's time outside reads over evm2's and over uncached evm2's, per block.
+    ratios: Vec<f64>,
+    ratios_nc: Vec<f64>,
+}
+
+impl Summary {
+    /// Adds a block's runs, in the order of [`ENGINES`], and returns the two ratios.
+    fn add(&mut self, runs: [&Run; 3]) -> (f64, f64) {
+        let exec = |run: &Run| ms(run.outside()).max(1e-3);
+        let [evm2, nc, yevm] = runs;
+        let (ratio, ratio_nc) = (exec(yevm) / exec(evm2), exec(yevm) / exec(nc));
+        for (totals, run) in self.totals.iter_mut().zip(runs) {
+            totals.add(run);
+        }
+        self.ratios.push(ratio);
+        self.ratios_nc.push(ratio_nc);
+        (ratio, ratio_nc)
+    }
+
+    fn print(&mut self, title: &str, mgas: f64, nc_note: &str) {
+        println!("\n{title}:");
+        println!(
+            "{:<8} {:>10} {:>10} {:>10} {:>9} {:>12}",
+            "", "total ms", "db ms", "exec ms", "Mgas/s", "exec Mgas/s"
+        );
+        for (name, totals) in ENGINES.iter().zip(&self.totals) {
+            println!(
+                "{name:<8} {:>10.1} {:>10.1} {:>10.1} {:>9.1} {:>12.1}{}",
+                ms(totals.time),
+                ms(totals.db),
+                ms(totals.exec()),
+                mgas / totals.time.as_secs_f64(),
+                mgas / totals.exec().as_secs_f64(),
+                if *name == "evm2-nc" { nc_note } else { "" },
+            );
+        }
+        let yevm = self.totals[2].exec().as_secs_f64();
+        for (name, engine, ratios) in [
+            ("evm2", 0, &mut self.ratios),
+            ("evm2-nc", 1, &mut self.ratios_nc),
+        ] {
+            ratios.sort_by(f64::total_cmp);
+            println!(
+                "yevm/{name} time outside reads: summed {:.3}; per block: median {:.2}, p10 {:.2}, p90 {:.2}",
+                yevm / self.totals[engine].exec().as_secs_f64(),
+                quantile(ratios, 0.5),
+                quantile(ratios, 0.1),
+                quantile(ratios, 0.9),
+            );
+        }
+    }
+}
+
+/// Executes blocks `from..=to` with every engine, `EXEC_BLOCK_PASSES` times each (twice unless
+/// set), on the same pre-block state, and sums each engine's first run and its fastest run
+/// outside reads. evm2-nc goes first on a block and takes the cold reads; evm2 and yevm follow
+/// in an order that alternates from block to block.
 fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
     eyre::ensure!(from <= to, "empty range {from}..{to}");
     let evm2 = EthEvmConfig::new(MAINNET.clone());
@@ -297,6 +395,7 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
         .ok()
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
+    load_kzg()?;
     for number in from.saturating_sub(warmup)..from {
         let block = factory
             .provider()?
@@ -309,14 +408,26 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
     if warmup > 0 {
         println!("warm-up: the {warmup} blocks before {from}, once with every engine");
     }
-    let mut totals: [Totals; 3] = Default::default();
+    let (mut first, mut fastest) = (Summary::default(), Summary::default());
     let (mut txs, mut gas) = (0usize, 0u64);
-    // yevm's time outside reads over evm2's and over uncached evm2's, per block.
-    let (mut ratios, mut ratios_nc, mut differ) = (Vec::new(), Vec::new(), Vec::new());
+    let mut differ = Vec::new();
 
+    // Times are outside reads; "1st" is each engine's first run of the block, the rest its
+    // fastest.
     println!(
-        "{:>9} {:>5} {:>7} | {:>9} {:>9} {:>9} {:>9} | {:>6} {:>6}",
-        "block", "txs", "Mgas", "evm2 ms", "nc ms", "yevm ms", "db ms", "y/e", "y/nc"
+        "{:>9} {:>5} {:>7} | {:>9} {:>9} {:>6} | {:>9} {:>9} {:>9} {:>9} | {:>6} {:>6}",
+        "block",
+        "txs",
+        "Mgas",
+        "evm2 1st",
+        "yevm 1st",
+        "y/e",
+        "evm2 ms",
+        "nc ms",
+        "yevm ms",
+        "db ms",
+        "y/e",
+        "y/nc"
     );
     for number in from..=to {
         let block = factory
@@ -331,87 +442,85 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
                 _ => measured(&yevm, state, &block),
             }
         };
-        let mut warm: [Option<Run>; 3] = Default::default();
-        let outside = |run: &Run| run.time.saturating_sub(run.reads.time);
-        for _pass in 0..passes {
-            for i in 0..3 {
-                let engine = (i + number as usize) % 3;
+        let order = if number % 2 == 0 {
+            [1, 0, 2]
+        } else {
+            [1, 2, 0]
+        };
+        let mut first_runs: [Option<Run>; 3] = Default::default();
+        let mut fastest_runs: [Option<Run>; 3] = Default::default();
+        for pass in 0..passes {
+            for engine in order {
                 let run = once(engine)?;
-                // The fastest pass is the one least disturbed by other work on the machine.
-                if warm[engine]
+                if pass == 0 {
+                    first_runs[engine] = Some(run);
+                } else if fastest_runs[engine]
                     .as_ref()
-                    .is_none_or(|best| outside(&run) < outside(best))
+                    .or(first_runs[engine].as_ref())
+                    .is_none_or(|best| run.outside() < best.outside())
                 {
-                    warm[engine] = Some(run);
+                    fastest_runs[engine] = Some(run);
                 }
             }
         }
-        let [Some(evm2_run), Some(nc_run), Some(yevm_run)] = warm else {
+        let [Some(evm2_first), Some(nc_first), Some(yevm_first)] = first_runs else {
             unreachable!("every engine ran")
         };
-
-        let exec = |run: &Run| ms(run.time.saturating_sub(run.reads.time)).max(1e-3);
-        let (ratio, ratio_nc) = (
-            exec(&yevm_run) / exec(&evm2_run),
-            exec(&yevm_run) / exec(&nc_run),
+        // A later run replaced the first one where it was faster.
+        let [evm2_run, nc_run, yevm_run] = fastest_runs;
+        let (evm2_run, nc_run, yevm_run) = (
+            evm2_run.as_ref().unwrap_or(&evm2_first),
+            nc_run.as_ref().unwrap_or(&nc_first),
+            yevm_run.as_ref().unwrap_or(&yevm_first),
         );
+
+        let (first_ratio, _) = first.add([&evm2_first, &nc_first, &yevm_first]);
+        let (ratio, ratio_nc) = fastest.add([evm2_run, nc_run, yevm_run]);
         println!(
-            "{number:>9} {:>5} {:>7.2} | {:>9.2} {:>9.2} {:>9.2} {:>9.2} | {ratio:>6.2} {ratio_nc:>6.2}",
+            "{number:>9} {:>5} {:>7.2} | {:>9.3} {:>9.3} {first_ratio:>6.2} | {:>9.3} {:>9.3} {:>9.3} {:>9.2} | {ratio:>6.2} {ratio_nc:>6.2}",
             block.body().transactions.len(),
             block.header().gas_used as f64 / 1e6,
-            ms(evm2_run.time),
-            ms(nc_run.time),
-            ms(yevm_run.time),
+            ms(evm2_first.outside()),
+            ms(yevm_first.outside()),
+            ms(evm2_run.outside()),
+            ms(nc_run.outside()),
+            ms(yevm_run.outside()),
             ms(yevm_run.reads.time),
         );
-        if nc_run.receipts != evm2_run.receipts
-            || yevm_run.receipts != evm2_run.receipts
-            || yevm_run.post != evm2_run.post
+        let same = |run: &Run| run.receipts == evm2_first.receipts && run.post == evm2_first.post;
+        if nc_first.receipts != evm2_first.receipts
+            || !same(&yevm_first)
+            || !same(yevm_run)
+            || !same(evm2_run)
         {
             differ.push(number);
         }
-        for (totals, run) in totals.iter_mut().zip([&evm2_run, &nc_run, &yevm_run]) {
-            totals.add(run);
-        }
-        ratios.push(ratio);
-        ratios_nc.push(ratio_nc);
         txs += block.body().transactions.len();
         gas += block.header().gas_used;
     }
 
     let mgas = gas as f64 / 1e6;
     println!(
-        "\n{} blocks {from}..={to}: {txs} txs, {mgas:.1} Mgas (warm runs)",
+        "\n{} blocks {from}..={to}: {txs} txs, {mgas:.1} Mgas",
         to - from + 1
     );
-    println!(
-        "{:<8} {:>10} {:>10} {:>10} {:>9} {:>12}",
-        "", "total ms", "db ms", "exec ms", "Mgas/s", "exec Mgas/s"
+    first.print(
+        "each engine's first run of a block",
+        mgas,
+        "  (ran first: it took the cold reads)",
     );
-    for (name, totals) in ENGINES.iter().zip(&totals) {
-        println!(
-            "{name:<8} {:>10.1} {:>10.1} {:>10.1} {:>9.1} {:>12.1}",
-            ms(totals.time),
-            ms(totals.db),
-            ms(totals.exec()),
-            mgas / totals.time.as_secs_f64(),
-            mgas / totals.exec().as_secs_f64(),
-        );
-    }
-    for (name, ratios) in [("evm2", &mut ratios), ("evm2-nc", &mut ratios_nc)] {
-        ratios.sort_by(f64::total_cmp);
-        println!(
-            "yevm/{name} time outside reads, per block: median {:.2}, p10 {:.2}, p90 {:.2}",
-            quantile(ratios, 0.5),
-            quantile(ratios, 0.1),
-            quantile(ratios, 0.9),
+    if passes > 1 {
+        fastest.print(
+            &format!("each engine's fastest of {passes} runs of a block"),
+            mgas,
+            "",
         );
     }
     if differ.is_empty() {
-        println!("receipts and post-states match in every block");
+        println!("\nreceipts and post-states match in every block");
     } else {
         println!(
-            "receipts or post-states differ in {} blocks: {differ:?}",
+            "\nreceipts or post-states differ in {} blocks: {differ:?}",
             differ.len()
         );
     }
