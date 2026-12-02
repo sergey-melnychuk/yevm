@@ -7,9 +7,10 @@
 //! mostly cold pages, the second pass reads pages the first one loaded.
 //!
 //! Given a range `<block>..<last>` (inclusive), it executes every block in it with three engines:
-//! evm2 as reth runs it, evm2 without reth's shared precompile result cache ("evm2-nc"), and
-//! yevm. It prints one line per block, sums each engine's time (total, in state reads, and the
-//! rest) and says whether the receipts and post-states agree.
+//! evm2 as reth's engine runs it, evm2 without the precompile result cache the engine gives it
+//! ("evm2-nc"), and yevm. It prints one line per block, sums each engine's time (total, in state
+//! reads, and the rest) and says whether the receipts and post-states agree. evm2's cache is
+//! kept for the range, as the node keeps it from block to block; yevm keeps its own.
 //!
 //! Two figures come out of a range, and they answer different questions:
 //!
@@ -58,7 +59,8 @@ use reth_ethereum::provider::{
 };
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt};
 use reth_evm::{
-    BundleState, ConfigureEvm, Evm, EvmEnv, database::StateProviderDatabase, execute::BlockExecutor,
+    BlockExecutorFactory, BundleState, ConfigureEvm, Evm, EvmEnv, SpecFor,
+    database::StateProviderDatabase, execute::BlockExecutor, precompile_cache::PrecompileCacheMap,
 };
 use reth_evm_ethereum::{EthEvmConfig, EvmFactory, RethEvmFactory};
 use reth_primitives_traits::RecoveredBlock;
@@ -196,8 +198,13 @@ fn state_before(factory: &Factory, block: u64) -> eyre::Result<StateProviderBox>
     Ok(BlockchainProvider::new(factory.clone())?.history_by_block_number(block - 1)?)
 }
 
-fn run(
-    evm_config: &impl ConfigureEvm<Primitives = EthPrimitives>,
+/// Executes `block` on `state` with `evm_config`'s engine. `kept` is where the engine keeps
+/// precompile results if it is evm2 with reth's factory: reth's engine hands every EVM it
+/// creates one such cache for the life of the node, and the block executor a configuration
+/// creates on its own gets none. (yevm keeps its own for the process; evm2-nc keeps none.)
+fn run<C: ConfigureEvm<Primitives = EthPrimitives>>(
+    evm_config: &C,
+    kept: &PrecompileCacheMap<SpecFor<C>>,
     state: StateProviderBox,
     block: &RecoveredBlock<Block>,
 ) -> eyre::Result<Run> {
@@ -207,7 +214,13 @@ fn run(
         reads: reads.clone(),
     };
     let start = Instant::now();
-    let mut executor = evm_config.executor_for_block(&mut db, block.sealed_block())?;
+    // `executor_for_block`, with the precompile cache.
+    let env = evm_config.evm_env(block.header())?;
+    let evm = evm_config.evm_with_precompile_cache(&mut db, env, kept.clone(), false);
+    let context = evm_config.context_for_block(block.sealed_block())?;
+    let mut executor = evm_config
+        .block_executor_factory()
+        .create_executor(evm, context);
     // The node always streams state updates to its state root task.
     executor.set_state_hook(|_| {});
     executor.apply_pre_execution_changes()?;
@@ -233,13 +246,14 @@ fn run(
 /// [`run`] for a run that is timed, in a frame of its own so that a profile can tell these runs
 /// from the warm-up's.
 #[inline(never)]
-fn measured(
-    evm_config: &impl ConfigureEvm<Primitives = EthPrimitives>,
+fn measured<C: ConfigureEvm<Primitives = EthPrimitives>>(
+    evm_config: &C,
+    kept: &PrecompileCacheMap<SpecFor<C>>,
     state: StateProviderBox,
     block: &RecoveredBlock<Block>,
 ) -> eyre::Result<Run> {
     // Not a tail call, which would leave no frame.
-    std::hint::black_box(run(evm_config, state, block))
+    std::hint::black_box(run(evm_config, kept, state, block))
 }
 
 fn ms(duration: Duration) -> f64 {
@@ -270,9 +284,9 @@ fn quantile(values: &[f64], q: f64) -> f64 {
     values[((values.len() - 1) as f64 * q).round() as usize]
 }
 
-/// reth's EVM factory with its shared precompile result cache off (custom factories default to
-/// uncached), to time evm2's own precompiles: reth's default factory caches every pure
-/// precompile's output by input, so evm2's second run of a block reuses the first one's.
+/// reth's EVM factory with its precompile result cache off (a custom factory's is, unless it
+/// says otherwise), to time evm2's own precompiles: with reth's factory evm2 answers a
+/// precompile call it has seen from the cache it is handed (see [`run`]).
 #[derive(Clone, Debug, Default)]
 struct Uncached(RethEvmFactory);
 
@@ -396,14 +410,25 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
     load_kzg()?;
+    // evm2's precompile results, kept for the range as the node's engine keeps them; the other
+    // two engines do not use what they are handed.
+    let (kept, unused) = (
+        PrecompileCacheMap::<evm2::SpecId>::default(),
+        PrecompileCacheMap::<evm2::SpecId>::default(),
+    );
     for number in from.saturating_sub(warmup)..from {
         let block = factory
             .provider()?
             .recovered_block(number.into(), TransactionVariant::WithHash)?
             .ok_or_else(|| eyre::eyre!("block {number} is not in the datadir"))?;
-        run(&evm2, state_before(factory, number)?, &block)?;
-        run(&evm2_uncached, state_before(factory, number)?, &block)?;
-        run(&yevm, state_before(factory, number)?, &block)?;
+        run(&evm2, &kept, state_before(factory, number)?, &block)?;
+        run(
+            &evm2_uncached,
+            &unused,
+            state_before(factory, number)?,
+            &block,
+        )?;
+        run(&yevm, &unused, state_before(factory, number)?, &block)?;
     }
     if warmup > 0 {
         println!("warm-up: the {warmup} blocks before {from}, once with every engine");
@@ -437,9 +462,9 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
         let once = |engine: usize| -> eyre::Result<Run> {
             let state = state_before(factory, number)?;
             match engine {
-                0 => measured(&evm2, state, &block),
-                1 => measured(&evm2_uncached, state, &block),
-                _ => measured(&yevm, state, &block),
+                0 => measured(&evm2, &kept, state, &block),
+                1 => measured(&evm2_uncached, &unused, state, &block),
+                _ => measured(&yevm, &unused, state, &block),
             }
         };
         let order = if number % 2 == 0 {
@@ -551,6 +576,7 @@ fn main() -> eyre::Result<()> {
         .ok_or_else(|| eyre::eyre!("block {number} is not in the datadir"))?;
     let evm2 = EthEvmConfig::new(MAINNET.clone());
     let yevm = YevmEvmConfig::new(MAINNET.clone());
+    let kept = PrecompileCacheMap::<evm2::SpecId>::default();
 
     println!(
         "block {number}: {} txs, {:.2} Mgas",
@@ -564,8 +590,14 @@ fn main() -> eyre::Result<()> {
     let mut runs = Vec::new();
     for pass in 1..=2 {
         for (name, result) in [
-            ("evm2", run(&evm2, state_before(factory, number)?, &block)),
-            ("yevm", run(&yevm, state_before(factory, number)?, &block)),
+            (
+                "evm2",
+                run(&evm2, &kept, state_before(factory, number)?, &block),
+            ),
+            (
+                "yevm",
+                run(&yevm, &kept, state_before(factory, number)?, &block),
+            ),
         ] {
             let result = result?;
             let reads = result.reads;
