@@ -1767,14 +1767,6 @@ async fn prepare(
     } else {
         (code, code_hash)
     };
-    // GASPRICE opcode returns effective gas price (EIP-1559: min(max_fee, base_fee + priority))
-    let mut evm = Evm::new(head, code, call.gas, chain_id, gas_price, blob_hashes);
-    // A zero hash marks code whose hash is not known, which must not share a cached table.
-    if let Some(hash) = code_hash.filter(|hash| !hash.is_zero())
-        && !evm.code.is_empty()
-    {
-        evm.set_jump_table(state.jump_table(&hash, &evm.code));
-    }
     let is_static = matches!(mode, CallMode::Static(_, _));
     let this = match mode {
         CallMode::Create(acc) => acc,
@@ -1801,15 +1793,26 @@ async fn prepare(
     };
     let is_create = matches!(mode, CallMode::Create(_) | CallMode::Create2(_));
     let checkpoint = state.checkpoint();
+    let gas = call.gas;
     callstack.push(CallFrame {
         call,
-        evm,
+        // Built in the frame rather than moved into it: the interpreter's state is most of a
+        // frame, and a copy of it for every call shows. GASPRICE returns the effective gas
+        // price (EIP-1559: min(max_fee, base_fee + priority)).
+        evm: Evm::new(head, code, gas, chain_id, gas_price, blob_hashes),
         ctx,
         checkpoint,
         target: (0, 0),
         is_create,
         new_account: false,
     });
+    let evm = &mut callstack.last_mut().expect("the frame just pushed").evm;
+    // A zero hash marks code whose hash is not known, which must not share a cached table.
+    if let Some(hash) = code_hash.filter(|hash| !hash.is_zero())
+        && !evm.code.is_empty()
+    {
+        evm.set_jump_table(state.jump_table(&hash, &evm.code));
+    }
     Ok(())
 }
 

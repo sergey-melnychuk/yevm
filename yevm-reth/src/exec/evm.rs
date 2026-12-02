@@ -29,7 +29,7 @@ use reth_evm_ethereum::EthEvmEnv;
 use yevm_core::{
     Call, Int, Tx,
     cache::{Cache, cut_back},
-    exe::{CallResult, Executor},
+    exe::{CallFrame, CallResult, Executor},
     misc::is_precompile,
     state::{Account, State},
 };
@@ -118,6 +118,8 @@ pub struct YevmEvm<'a> {
     /// An account's changed storage while [`Self::commit_in_place`] commits it, reused to keep
     /// its allocation.
     storage: StorageOverlay,
+    /// The call stack of the last transaction, empty: the next one's frames go where its were.
+    frames: Vec<CallFrame>,
     env: EthEvmEnv,
     /// Inspector installed by callers; its presence makes execution fail since yevm cannot run
     /// it.
@@ -182,6 +184,7 @@ impl<'a> YevmEvm<'a> {
             cache,
             originals: AddressMap::default(),
             storage: StorageOverlay::default(),
+            frames: Vec::new(),
             env,
             inspector: None,
         }
@@ -353,9 +356,13 @@ impl<'a> YevmEvm<'a> {
             self.originals.insert(address, info);
         }
         let mut state = DbState::new(cache, &mut self.db, &mut self.originals);
+        executor.callstack = std::mem::take(&mut self.frames);
         // `DbState` never misses, so the executor completes without suspending.
-        let outcome = poll_once(executor.run(tx, head, &mut state, &NoChain))?;
+        let outcome = poll_once(executor.run(tx, head, &mut state, &NoChain));
         let error = state.into_error();
+        self.frames = std::mem::take(&mut executor.callstack);
+        self.frames.clear();
+        let outcome = outcome?;
         if let Some(error) = error {
             return Err(HandlerError::Database(error));
         }
