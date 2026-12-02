@@ -11,6 +11,13 @@ use ark as backend;
 #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
 use mcl as backend;
 
+/// Sets the backend up, unless it is: native builds set mcl's curve up, the others have nothing
+/// to do.
+pub(super) fn load() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
+    mcl::init();
+}
+
 /// ecAdd (precompile 0x06) - BN128 point addition
 /// Gas: 150
 pub fn ec_add(input: &[u8], gas_limit: i64) -> (bool, Vec<u8>, i64) {
@@ -217,6 +224,12 @@ mod tests {
                     expected,
                     "pairing with a curve point #{i}"
                 );
+                // The membership check here against mcl's multiplication by the order.
+                assert_eq!(
+                    mcl::in_subgroup_by_order(&encode_g2(point)),
+                    Some((expected.is_some(), expected.is_some())),
+                    "membership of a curve point #{i}"
+                );
                 if expected.is_none() {
                     outside += 1;
                 }
@@ -224,6 +237,11 @@ mod tests {
             // In the subgroup: e(aG1, bG2) · e(-abG1, G2) = 1, and a random pair rarely holds.
             let (a, b) = (Fr::from(word(seed)), Fr::from(word(seed)));
             let q = (G2Projective::generator() * b).into_affine();
+            assert_eq!(
+                mcl::in_subgroup_by_order(&encode_g2(q)),
+                Some((true, true)),
+                "membership of a group element #{i}"
+            );
             let generator = encode_g2(G2Projective::generator().into_affine());
             let holds = [
                 &g1(&fr_bytes(a))[..],

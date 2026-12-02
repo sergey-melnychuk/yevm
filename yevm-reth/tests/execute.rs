@@ -573,3 +573,53 @@ fn erc20_transfers_match_evm2() {
     assert_eq!(yevm_result, evm2_result);
     assert_eq!(yevm_state, evm2_state);
 }
+
+/// yevm rejects a G2 point that is on the curve but outside the subgroup, also once evm2 has
+/// run a pairing in the process. Both run bn254 on mcl, whose settings are global: evm2 turns
+/// off mcl's own subgroup check of a G2 point (it has a faster one), so yevm cannot leave the
+/// check to mcl.
+#[test]
+fn g2_points_outside_the_subgroup_fail_after_evm2_ran_a_pairing() {
+    use alloy_primitives::hex;
+    let g1 = hex!(
+        "0000000000000000000000000000000000000000000000000000000000000001"
+        "0000000000000000000000000000000000000000000000000000000000000002"
+    );
+    let neg_g1 = hex!(
+        "0000000000000000000000000000000000000000000000000000000000000001"
+        "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+    );
+    let g2 = hex!(
+        "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2"
+        "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed"
+        "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b"
+        "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+    );
+    // x = 1 + 2u, with a y that puts it on the twist; r times the point is not the identity.
+    let outside = hex!(
+        "0000000000000000000000000000000000000000000000000000000000000002"
+        "0000000000000000000000000000000000000000000000000000000000000001"
+        "1b2a1855a4e18488457f136e6ecb627341346445800ed2ed6ab74dc9af538a66"
+        "05202d732f082c817c10572228d33ffff38c112711b9b854f4e301b1c254340c"
+    );
+    let gas = 1_000_000;
+
+    // e(G1, G2) * e(-G1, G2) == 1: with yevm, which sets mcl up, and then with evm2, which
+    // changes its settings.
+    let holds = [&g1[..], &g2, &neg_g1, &g2].concat();
+    assert_eq!(yevm_core::pre::run(8, &holds, gas as i64).1[31], 1);
+    let mut tracker = evm2::interpreter::GasTracker::new(gas);
+    let output = evm2::precompiles::bn254::pair::run_istanbul(&holds, &mut tracker)
+        .expect("a valid pairing input");
+    assert_eq!(output.bytes()[31], 1);
+    let invalid = [&g1[..], &outside].concat();
+    let mut tracker = evm2::interpreter::GasTracker::new(gas);
+    assert!(evm2::precompiles::bn254::pair::run_istanbul(&invalid, &mut tracker).is_err());
+
+    assert_eq!(yevm_core::pre::run(8, &holds, gas as i64).1[31], 1);
+    assert_eq!(
+        yevm_core::pre::run(8, &invalid, gas as i64),
+        (false, vec![], gas as i64),
+        "yevm accepts a G2 point outside the subgroup"
+    );
+}

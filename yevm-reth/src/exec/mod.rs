@@ -153,12 +153,20 @@ pub struct YevmEvmConfig<C = ChainSpec> {
 
 impl<C> YevmEvmConfig<C> {
     /// Creates a configuration for the given chain. The first one created in the process also
-    /// starts loading the KZG trusted setup in the background, so that the first block with a
-    /// point evaluation does not wait for it.
+    /// prepares what precompiles otherwise prepare when a block first calls them.
+    ///
+    /// evm2's bn254 goes first. It and yevm's both run on mcl, whose curve and settings are
+    /// global to the process, and each sets mcl up when it first needs it: evm2 always, yevm
+    /// only if nobody has. In this order mcl is set up once, before anything executes; were
+    /// evm2 to come to it later, it would set mcl up again while yevm may be computing with it.
     pub fn new(chain_spec: Arc<C>) -> Self {
         static WARM_UP: std::sync::Once = std::sync::Once::new();
         WARM_UP.call_once(|| {
-            std::thread::spawn(yevm_core::pre::warm_up);
+            // Adding the point at infinity to itself: any bn254 precompile sets evm2's up.
+            let mut gas = evm2::interpreter::GasTracker::new(150);
+            let sum = evm2::precompiles::bn254::add::run_istanbul(&[0; 128], &mut gas);
+            debug_assert!(sum.is_ok());
+            yevm_core::pre::warm_up();
         });
         Self {
             executor_factory: YevmBlockExecutorFactory::new(chain_spec.clone()),

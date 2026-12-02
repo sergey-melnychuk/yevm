@@ -11,9 +11,12 @@ mod sha256;
 
 /// Prepares what precompiles otherwise prepare on first use, so that the first transaction
 /// calling them does not wait for it: the fixed points of the KZG proof check (the whole trusted
-/// setup in the browser and ESP32 builds, hundreds of milliseconds).
+/// setup in the browser and ESP32 builds, hundreds of milliseconds), and in native builds mcl's
+/// curve for bn254. mcl's setup is global to the process: a host that runs something else on
+/// mcl sets that up first (see `bn128::mcl::init`).
 pub fn warm_up() {
     kzg::load_settings();
+    bn128::load();
 }
 
 /// Run a precompile. Returns `(success, output, gas_used)`.
