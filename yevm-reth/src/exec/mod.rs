@@ -47,6 +47,7 @@ use silt_node::reads::ReadTouchSink;
 use std::sync::Arc;
 
 mod convert;
+mod precompiles;
 mod state;
 
 mod evm;

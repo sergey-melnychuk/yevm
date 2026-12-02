@@ -443,6 +443,10 @@ impl State for DbState<'_, '_> {
         self.cache.expect_code(hash);
     }
 
+    fn precompile(&mut self, id: u64, input: &[u8], gas_limit: i64) -> (bool, Vec<u8>, i64) {
+        super::precompiles::run(id, input, gas_limit)
+    }
+
     fn jump_table(&mut self, hash: &Int, code: &[u8]) -> Arc<JumpTable> {
         let Self {
             cache, originals, ..

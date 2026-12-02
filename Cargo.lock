@@ -14264,6 +14264,7 @@ dependencies = [
  "codspeed-criterion-compat",
  "evm2",
  "eyre",
+ "foldhash 0.2.0",
  "futures",
  "libc",
  "reth-chainspec",

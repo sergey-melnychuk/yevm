@@ -309,6 +309,13 @@ pub trait State {
         })
     }
 
+    /// Runs precompile `id` on `input` with `gas_limit`, like [`crate::pre::run`]. A state may
+    /// answer from results it kept: a precompile's result depends on its input alone, and on
+    /// the gas limit only in that it fails when the limit is below its cost.
+    fn precompile(&mut self, id: u64, input: &[u8], gas_limit: i64) -> (bool, Vec<u8>, i64) {
+        crate::pre::run(id, input, gas_limit)
+    }
+
     /// Returns the jump table of `code`, whose hash is `hash`. States may cache it by hash.
     fn jump_table(&mut self, _hash: &Int, code: &[u8]) -> Arc<JumpTable> {
         Arc::new(JumpTable::new(code))

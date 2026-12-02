@@ -1109,7 +1109,7 @@ impl Executor {
         if !frame.is_create && call_to_is_precompile {
             let id = self.call.to.expect("verified precompile address").as_u64();
             let (ok, out, gas_used) =
-                crate::pre::run(id, &self.call.data.0, frame.evm.gas_remaining());
+                state.precompile(id, &self.call.data.0, frame.evm.gas_remaining());
             let _ = frame.evm.gas_charge(gas_used);
             frame.evm.apply(state);
 
@@ -1409,7 +1409,7 @@ impl Executor {
                         // (avoids OOG when child_gas > remaining); keep access cost.
                         let id = call.to.expect("verified precompile address").as_u64();
                         let (ok, out, gas_used) =
-                            crate::pre::run(id, &call.data.0, call.gas as i64);
+                            state.precompile(id, &call.data.0, call.gas as i64);
                         this.evm.pending_gas_charge -= call.gas as i64;
                         this.evm.pending_gas_charge += gas_used;
 

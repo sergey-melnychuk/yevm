@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 yevm-base.workspace = true
 yevm-core.workspace = true
+foldhash.workspace = true
 yevm-misc.workspace = true
 eyre.workspace = true
 async-trait.workspace = true
