@@ -339,7 +339,12 @@ impl<'a> YevmEvm<'a> {
                     convert::account(info.as_ref(), info.as_ref().and_then(|i| i.code.as_ref()))
                 }
             };
-            cache.merge(&convert::acc(address), account);
+            let sender = convert::acc(address);
+            cache.merge(&sender, account);
+            if top_up.is_some() {
+                // Loaded with the credit, which is a change from `info`.
+                cache.mark_changed(&sender);
+            }
             self.originals.insert(address, info);
         }
         let mut state = DbState::new(cache, &mut self.db, &mut self.originals);
@@ -489,14 +494,21 @@ impl<'a> YevmEvm<'a> {
         // Accounts the transaction created; one it also destroyed (EIP-6780) is reported as
         // unchanged, since it does not exist before or after the transaction.
         let created = self.cache.created();
-        for (acc, account, slots) in self.cache.entries() {
+        for (acc, account, slots, changed) in self.cache.entries_changed() {
+            // Most accounts a transaction loads it only reads: the journal has not written to
+            // those, and they are passed over without looking up what they were loaded as. Not
+            // an empty one, though: if the state holds it, having been touched deletes it
+            // (EIP-161), which the comparison below finds.
+            if !changed && !account.is_empty() {
+                continue;
+            }
             let address = convert::address(acc);
             let original = match self.originals.remove(&address) {
                 Some(original) => original,
                 None => self.db.get_account(&address)?,
             };
-            // Most accounts a transaction loads it only reads: skip those without building their
-            // info (`changes.is_changed()` below would be false for them).
+            // A write may have changed nothing, or have been reverted: skip those without
+            // building their info (`changes.is_changed()` below would be false for them).
             if !created.contains(acc)
                 && convert::info_unchanged(original.as_ref(), account)
                 && (original.is_none() || slots.values().all(|slot| slot.original == slot.current))

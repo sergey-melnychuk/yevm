@@ -33,6 +33,10 @@ struct AccountEntry {
     /// The chain may still hold storage at a created address (the collisions of EIP-7610), but a
     /// creation discards it, as it does in the spec's `process_create_message`.
     fresh: bool,
+    /// Whether the account or a slot of it was written since it was loaded (a write that was
+    /// reverted, or that wrote the same value back, counts): without one, the account and
+    /// every slot have their original values.
+    changed: bool,
 }
 
 impl Default for AccountEntry {
@@ -45,6 +49,7 @@ impl Default for AccountEntry {
             },
             storage: HashMap::new(),
             fresh: false,
+            changed: false,
         }
     }
 }
@@ -244,6 +249,26 @@ impl Cache {
             .map(|(acc, entry)| (acc, &entry.account, &entry.storage))
     }
 
+    /// [`Self::entries`], each with whether the account or a slot of it was written since the
+    /// account was loaded (or [`Self::mark_changed`] was called for it). When not, it is as
+    /// loaded, and a host that commits changes can pass over it: most accounts a transaction
+    /// loads it only reads.
+    pub fn entries_changed(
+        &self,
+    ) -> impl Iterator<Item = (&Acc, &Account, &HashMap<Int, Slot>, bool)> {
+        self.accounts
+            .iter()
+            .map(|(acc, entry)| (acc, &entry.account, &entry.storage, entry.changed))
+    }
+
+    /// Marks a loaded account as changed, for a host that loaded it with a state other than
+    /// the one it will compare with (see [`Self::entries_changed`]).
+    pub fn mark_changed(&mut self, acc: &Acc) {
+        if let Some(entry) = self.accounts.get_mut(acc) {
+            entry.changed = true;
+        }
+    }
+
     pub fn reset(&mut self) {
         self.transient.clear();
         self.warm_accs.clear();
@@ -263,6 +288,7 @@ impl Cache {
                 slot.original = slot.current;
                 slot.warm = false;
             }
+            account.changed = false;
         }
 
         self.total_fetch_calls = 0;
@@ -498,6 +524,9 @@ impl Cache {
         }
         slot.warm = true;
         slot.current = val;
+        if let Some(entry) = self.accounts.get_mut(acc) {
+            entry.changed = true;
+        }
         // The events and undo records of `get_with_warmth` followed by `put_warm`.
         self.trace(|| {
             Event::Get(Target::Store {
@@ -549,6 +578,7 @@ impl Cache {
             let f = lift(|[a, b]| a + b);
             let new = f([old, by]);
             entry.account.nonce = new;
+            entry.changed = true;
             (old, new)
         };
         self.journal(Revert::Nonce(*acc, old), || {
@@ -574,6 +604,7 @@ impl Cache {
             let entry = entry(&mut self.accounts, &mut self.spare_storage, *acc, load);
             let prev = entry.account.value;
             entry.account.value = value;
+            entry.changed = true;
             prev
         };
         self.journal(Revert::Value(*acc, prev), || {
@@ -598,6 +629,7 @@ impl Cache {
     ) -> Int {
         let (prev_code, prev) = {
             let entry = entry(&mut self.accounts, &mut self.spare_storage, *acc, load);
+            entry.changed = true;
             std::mem::replace(&mut entry.account.code, (code, hash))
         };
         // Code replaced by code (a delegation changed or cleared) is kept by hash, so that a
@@ -645,6 +677,7 @@ fn entry<'a>(
         account: load(),
         storage: spare.pop().unwrap_or_default(),
         fresh: false,
+        changed: false,
     })
 }
 
@@ -746,6 +779,7 @@ impl State for Cache {
         });
         let prev = slot.current;
         slot.current = val;
+        entry.changed = true;
         self.journal(Revert::Store(*acc, *key, prev), || {
             Event::Put(
                 Target::Store {
@@ -922,6 +956,7 @@ impl State for Cache {
                 account: info,
                 storage,
                 fresh: true,
+                changed: true,
             },
         ) {
             recycle(&mut self.spare_storage, &mut old.storage);
@@ -1102,6 +1137,7 @@ impl State for Cache {
                 account,
                 storage,
                 fresh: true,
+                changed: true,
             };
             if let Some(mut old) = self.accounts.insert(acc, empty) {
                 recycle(&mut self.spare_storage, &mut old.storage);
@@ -1160,6 +1196,7 @@ impl State for Cache {
         });
         let cold = !std::mem::replace(&mut slot.warm, true);
         let prev = std::mem::replace(&mut slot.current, val);
+        entry.changed = true;
         if cold {
             self.journal(Revert::WarmKey(*acc, *key), || Event::WarmKey(*acc, *key));
         }
