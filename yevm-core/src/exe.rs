@@ -1167,7 +1167,8 @@ impl Executor {
                     last_new_account = this.new_account;
                     drop_top(&mut self.callstack);
                 }
-                StepResult::Call(call, mode) => {
+                StepResult::Call(mode) => {
+                    let call = this.evm.take_call().expect("a call was yielded");
                     if state.records_trace() {
                         state.emit(Event::Call(call.clone(), mode));
                     }

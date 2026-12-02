@@ -495,7 +495,10 @@ mod fused {
 pub enum StepResult {
     End,
     Ok,
-    Call(Call, CallMode),
+    /// The instruction calls or creates: the call itself is left in the frame (see
+    /// [`Evm::take_call`]), so that this result stays small enough to be returned without a
+    /// copy routine at every return from [`Evm::run`].
+    Call(CallMode),
     Return(Vec<u8>),
     Revert(Vec<u8>),
     Halt(HaltReason),
@@ -754,6 +757,9 @@ pub struct Evm {
     /// The code (and its hash) the frame of the call the instruction yields will run, loaded
     /// by the instruction with the account it calls, so the executor need not look it up again.
     pub(crate) callee_code: Option<(Code, Int)>,
+    /// The call of the instruction that yielded [`StepResult::Call`], until the executor
+    /// takes it.
+    call: Option<Call>,
     /// Accounts and slots the instruction read (EIP-7928), recorded in the state once it
     /// completes or halts.
     pub(crate) pending_access: Vec<Acc>,
@@ -811,12 +817,18 @@ impl Evm {
             pending_state_credit: 0,
             new_account_charged: false,
             callee_code: None,
+            call: None,
             pending_access: Vec::new(),
             pending_access_keys: Vec::new(),
             pending_acc_warmup: [Acc::ZERO; 2],
             pending_acc_count: 0,
             step: None,
         }
+    }
+
+    /// Takes the call of the instruction that yielded [`StepResult::Call`].
+    pub fn take_call(&mut self) -> Option<Call> {
+        self.call.take()
     }
 
     /// Returns whether `acc` is cold: neither warm in `state` nor warmed by the instruction being
@@ -2562,7 +2574,8 @@ impl Evm {
                     step.debug.push(format!("CALL:mode={mode:?}"));
                     state.emit(Event::Step(*step));
                 }
-                Ok(StepResult::Call(call, mode))
+                self.call = Some(call);
+                Ok(StepResult::Call(mode))
             }
         }
     }
