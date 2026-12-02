@@ -12,6 +12,10 @@
 //! without reth's shared precompile result cache ("evm2-nc"), with which evm2's warm run would
 //! otherwise reuse the precompile outputs of its first run. `EXEC_BLOCK_PASSES=<n>` runs each
 //! engine n times per block instead of twice and keeps each engine's fastest run.
+//! `EXEC_BLOCK_WARMUP=<n>` first executes the n blocks before the range once with every engine,
+//! untimed: a node has executed them, and the engines keep what they learned from the code those
+//! blocks ran (yevm fuses the instructions of code that has run enough, evm2 keeps precompile
+//! results).
 //!
 //! Usage:
 //!   cargo run --release -p yevm-reth --bin exec-block -- <datadir> <block>[..<last>] [top]
@@ -206,6 +210,18 @@ fn run(
     })
 }
 
+/// [`run`] for a run that is timed, in a frame of its own so that a profile can tell these runs
+/// from the warm-up's.
+#[inline(never)]
+fn measured(
+    evm_config: &impl ConfigureEvm<Primitives = EthPrimitives>,
+    state: StateProviderBox,
+    block: &RecoveredBlock<Block>,
+) -> eyre::Result<Run> {
+    // Not a tail call, which would leave no frame.
+    std::hint::black_box(run(evm_config, state, block))
+}
+
 fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
@@ -277,6 +293,22 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
         .and_then(|n| n.parse::<usize>().ok())
         .unwrap_or(2)
         .max(1);
+    let warmup = std::env::var("EXEC_BLOCK_WARMUP")
+        .ok()
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    for number in from.saturating_sub(warmup)..from {
+        let block = factory
+            .provider()?
+            .recovered_block(number.into(), TransactionVariant::WithHash)?
+            .ok_or_else(|| eyre::eyre!("block {number} is not in the datadir"))?;
+        run(&evm2, state_before(factory, number)?, &block)?;
+        run(&evm2_uncached, state_before(factory, number)?, &block)?;
+        run(&yevm, state_before(factory, number)?, &block)?;
+    }
+    if warmup > 0 {
+        println!("warm-up: the {warmup} blocks before {from}, once with every engine");
+    }
     let mut totals: [Totals; 3] = Default::default();
     let (mut txs, mut gas) = (0usize, 0u64);
     // yevm's time outside reads over evm2's and over uncached evm2's, per block.
@@ -294,9 +326,9 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
         let once = |engine: usize| -> eyre::Result<Run> {
             let state = state_before(factory, number)?;
             match engine {
-                0 => run(&evm2, state, &block),
-                1 => run(&evm2_uncached, state, &block),
-                _ => run(&yevm, state, &block),
+                0 => measured(&evm2, state, &block),
+                1 => measured(&evm2_uncached, state, &block),
+                _ => measured(&yevm, state, &block),
             }
         };
         let mut warm: [Option<Run>; 3] = Default::default();
