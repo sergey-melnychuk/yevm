@@ -191,6 +191,32 @@ macro_rules! fused_table {
             (0x25, [DUP2, MSTORE], [PUSH1, ADD]),
             (0x26, [MSTORE], [PUSH1]),
             (0x27, [MSTORE], [PUSH1, ADD]),
+            (0x28, [PUSH1, SWAP1, DUP2, MSTORE], [PUSH1]),
+            (0x29, [PUSH1, MSTORE], [PUSH1, SWAP1]),
+            (0x2A, [SWAP1, DUP2, MSTORE], [PUSH1, ADD]),
+            (0x2B, [SWAP1, DUP2, MSTORE], [PUSH1, ADD, PUSH1]),
+            (0x2C, [PUSH20, AND, DUP2, MSTORE], [PUSH1, ADD]),
+            (0x2D, [PUSH1, MLOAD], [DUP1]),
+            // More jumps, stack moves and arithmetic.
+            (0x2E, [SUB, PUSH2, JUMPI], []),
+            (0x2F, [SUB, SLT, ISZERO, PUSH2, JUMPI], []),
+            (0x4C, [DUP2, AND, DUP2, EQ, PUSH2, JUMPI], []),
+            (0x4D, [ISZERO, ISZERO, ISZERO, PUSH2, JUMPI], []),
+            (0x4E, [PUSH2, DUP4], []),
+            (0x4F, [PUSH2, PUSH1], []),
+            (0xF6, [SWAP1, SWAP2], []),
+            (0xF7, [SUB, SWAP1], []),
+            (0xF8, [DUP7, ADD], []),
+            (0xF9, [PUSH1, NOT], []),
+            (0xFB, [PUSH1, MUL], []),
+            (0xFC, [DUP1, CALLDATALOAD], []),
+            (0x1F, [PUSH1, CALLDATALOAD], []),
+            // Arithmetic modulo a constant, as hash functions written out round by round have
+            // it: thousands of instructions without a jump.
+            (0x0C, [ADDMOD, DUP4, SWAP1, DUP2], []),
+            (0x0D, [DUP1, DUP3, DUP1, MULMOD, DUP1, MULMOD], []),
+            (0x0E, [MULMOD, DUP4, SWAP2], []),
+            (0x0F, [ADDMOD, SWAP1, DUP3, DUP3], []),
         }
     };
 }
@@ -205,15 +231,20 @@ mod fused {
     /// The opcodes of the instructions that can be fused.
     pub(super) mod ops {
         pub const ADD: u8 = 0x01;
+        pub const MUL: u8 = 0x02;
         pub const SUB: u8 = 0x03;
+        pub const ADDMOD: u8 = 0x08;
+        pub const MULMOD: u8 = 0x09;
         pub const LT: u8 = 0x10;
         pub const GT: u8 = 0x11;
         pub const SLT: u8 = 0x12;
         pub const EQ: u8 = 0x14;
         pub const ISZERO: u8 = 0x15;
         pub const AND: u8 = 0x16;
+        pub const NOT: u8 = 0x19;
         pub const SHL: u8 = 0x1B;
         pub const SHR: u8 = 0x1C;
+        pub const CALLDATALOAD: u8 = 0x35;
         pub const POP: u8 = 0x50;
         pub const MLOAD: u8 = 0x51;
         pub const MSTORE: u8 = 0x52;
@@ -230,6 +261,7 @@ mod fused {
         pub const DUP4: u8 = 0x83;
         pub const DUP5: u8 = 0x84;
         pub const DUP6: u8 = 0x85;
+        pub const DUP7: u8 = 0x86;
         pub const DUP16: u8 = 0x8F;
         pub const SWAP1: u8 = 0x90;
         pub const SWAP2: u8 = 0x91;
@@ -277,7 +309,9 @@ mod fused {
             SWAP1..=SWAP16 => ((op - SWAP1) as isize + 2, 0, 3),
             POP => (1, -1, 2),
             ADD | SUB | LT | GT | SLT | EQ | AND | SHL | SHR => (2, -1, 3),
-            ISZERO | MLOAD => (1, 0, 3),
+            MUL => (2, -1, 5),
+            ADDMOD | MULMOD => (3, -2, 8),
+            ISZERO | NOT | MLOAD | CALLDATALOAD => (1, 0, 3),
             MSTORE => (2, -2, 3),
             JUMP => (1, -1, 8),
             JUMPI => (2, -2, 10),
@@ -1834,6 +1868,7 @@ impl Evm {
             (DUP4) => { micro!(@dup 4) };
             (DUP5) => { micro!(@dup 5) };
             (DUP6) => { micro!(@dup 6) };
+            (DUP7) => { micro!(@dup 7) };
             (@dup $n:literal) => {{
                 put!(0, at!($n));
                 pushed!();
@@ -1856,7 +1891,26 @@ impl Evm {
                 skip!(1);
             }};
             (ADD) => { micro!(@binary |a, b| a.wrapping_add(b)) };
+            (MUL) => { micro!(@binary |a, b| a.wrapping_mul(b)) };
             (SUB) => { micro!(@binary |a, b| difference(a, b)) };
+            (ADDMOD) => {{
+                put!(3, at!(1).add_mod(at!(2), at!(3)));
+                drop!(2);
+                skip!(1);
+            }};
+            (MULMOD) => {{
+                put!(3, ops::mulmod::mul_mod(at!(1), at!(2), at!(3)));
+                drop!(2);
+                skip!(1);
+            }};
+            (NOT) => {{
+                put!(1, !at!(1));
+                skip!(1);
+            }};
+            (CALLDATALOAD) => {{
+                put!(1, calldata_word(&call.data.0, at!(1)));
+                skip!(1);
+            }};
             (AND) => { micro!(@binary |a, b| a & b) };
             (LT) => { micro!(@binary |a, b| flag(less(a, b))) };
             (GT) => { micro!(@binary |a, b| flag(less(b, a))) };
@@ -2127,30 +2181,7 @@ impl Evm {
                     skip!(1);
                 }
                 // CALLDATALOAD, zero-padded past the end of the calldata
-                0x35 => unary!(3, |offset| {
-                    let data = &call.data.0;
-                    let mut bytes = [0u8; 32];
-                    if let Ok(offset) = usize::try_from(offset)
-                        && offset < data.len()
-                    {
-                        // A whole word is one unaligned load. (A copy from a subslice is not:
-                        // the compiler merges it with the tail's copy into a memcpy call.)
-                        if offset + 32 <= data.len() {
-                            // SAFETY: `offset + 32 <= data.len()`, so the 32 bytes read are in
-                            // `data`; `[u8; 32]` has no alignment or validity requirement.
-                            bytes = unsafe {
-                                data.as_ptr()
-                                    .add(offset)
-                                    .cast::<[u8; 32]>()
-                                    .read_unaligned()
-                            };
-                        } else {
-                            let len = data.len() - offset;
-                            bytes[..len].copy_from_slice(&data[offset..]);
-                        }
-                    }
-                    U256::from_be_bytes(bytes)
-                }),
+                0x35 => unary!(3, |offset| calldata_word(&call.data.0, offset)),
                 // CALLDATASIZE
                 0x36 => {
                     charge!(2);
@@ -2658,12 +2689,33 @@ impl Evm {
                 0x25 => fused_op!(0x25),
                 0x26 => fused_op!(0x26),
                 0x27 => fused_op!(0x27),
+                0x28 => fused_op!(0x28),
+                0x29 => fused_op!(0x29),
+                0x2A => fused_op!(0x2A),
+                0x2B => fused_op!(0x2B),
+                0x2C => fused_op!(0x2C),
+                0x2D => fused_op!(0x2D),
+                0x2E => fused_op!(0x2E),
+                0x2F => fused_op!(0x2F),
+                0x4C => fused_op!(0x4C),
+                0x4D => fused_op!(0x4D),
+                0x4E => fused_op!(0x4E),
+                0x4F => fused_op!(0x4F),
+                0xF6 => fused_op!(0xF6),
+                0xF7 => fused_op!(0xF7),
+                0xF8 => fused_op!(0xF8),
+                0xF9 => fused_op!(0xF9),
+                0xFB => fused_op!(0xFB),
+                0xFC => fused_op!(0xFC),
+                0x1F => fused_op!(0x1F),
+                0x0C => fused_op!(0x0C),
+                0x0D => fused_op!(0x0D),
+                0x0E => fused_op!(0x0E),
+                0x0F => fused_op!(0x0F),
                 // Every other opcode (calls, creations, returns, halts and the undefined ones),
                 // listed for the same reason.
-                0x0C | 0x0D | 0x0E | 0x0F | 0x1E | 0x1F | 0x28 | 0x29 | 0x2A | 0x2B | 0x2C
-                | 0x2D | 0x2E | 0x2F | 0x3C | 0x40 | 0x4A | 0x4B | 0x4C | 0x4D | 0x4E | 0x4F
-                | 0xE6 | 0xE7 | 0xE8 | 0xF0 | 0xF1 | 0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0xF7
-                | 0xF8 | 0xF9 | 0xFA | 0xFB | 0xFC | 0xFD | 0xFE => {
+                0x1E | 0x3C | 0x40 | 0x4A | 0x4B | 0xE6 | 0xE7 | 0xE8 | 0xF0 | 0xF1 | 0xF2
+                | 0xF3 | 0xF4 | 0xF5 | 0xFA | 0xFD | 0xFE => {
                     generic!();
                 }
             }
@@ -2801,6 +2853,32 @@ impl Evm {
             }
         }
     }
+}
+
+/// The word of `data` at `offset` as CALLDATALOAD reads it: zero bytes where `data` ends.
+#[inline(always)]
+fn calldata_word(data: &[u8], offset: U256) -> U256 {
+    let mut bytes = [0u8; 32];
+    if let Ok(offset) = usize::try_from(offset)
+        && offset < data.len()
+    {
+        // A whole word is one unaligned load. (A copy from a subslice is not: the compiler
+        // merges it with the tail's copy into a memcpy call.)
+        if offset + 32 <= data.len() {
+            // SAFETY: `offset + 32 <= data.len()`, so the 32 bytes read are in `data`;
+            // `[u8; 32]` has no alignment or validity requirement.
+            bytes = unsafe {
+                data.as_ptr()
+                    .add(offset)
+                    .cast::<[u8; 32]>()
+                    .read_unaligned()
+            };
+        } else {
+            let len = data.len() - offset;
+            bytes[..len].copy_from_slice(&data[offset..]);
+        }
+    }
+    U256::from_be_bytes(bytes)
 }
 
 /// A word as its high and low halves.
@@ -3434,7 +3512,8 @@ mod tests {
             0x01, 0x03, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x1B, 0x1C, 0x50, 0x50, 0x51,
             0x52, 0x56, 0x57, 0x57, 0x5B, 0x5B, 0x5F, 0x60, 0x60, 0x60, 0x60, 0x61, 0x61, 0x61,
             0x63, 0x73, 0x7F, 0x80, 0x80, 0x81, 0x81, 0x82, 0x83, 0x84, 0x85, 0x90, 0x90, 0x91,
-            0x92, 0x93, 0x02, 0x19, 0x58, 0xA5, 0xB0, 0x21, 0xEF,
+            0x92, 0x93, 0x02, 0x19, 0x58, 0xA5, 0xB0, 0x21, 0xEF, 0x08, 0x09, 0x09, 0x35, 0x86,
+            0x0D, 0x2E, 0xFC,
         ];
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         for round in 0..3000 {
