@@ -347,11 +347,15 @@ impl Cache {
     }
 
     /// Journals a state change: as `undo` when no trace is recorded, otherwise as `event`.
-    fn journal(&mut self, undo: Revert, event: impl FnOnce() -> Event) {
+    ///
+    /// The undo record is built where it is pushed. Built ahead of the choice, it is put
+    /// together on the stack and copied from there in wider pieces than it was written in,
+    /// which waits for those writes to leave the store buffer, on every journaled change.
+    fn journal(&mut self, undo: impl FnOnce() -> Revert, event: impl FnOnce() -> Event) {
         if self.records_trace() {
             self.emit(event());
         } else {
-            self.undo.push(undo);
+            self.undo.push(undo());
         }
     }
 
@@ -473,7 +477,7 @@ impl Cache {
         key: &Int,
         load: Option<impl FnOnce() -> Int>,
     ) -> Option<(Int, bool)> {
-        let slot = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
+        let (slot, _) = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
         let (current, cold) = (slot.current, !std::mem::replace(&mut slot.warm, true));
         self.trace(|| {
             Event::Get(Target::Store {
@@ -483,7 +487,10 @@ impl Cache {
             })
         });
         if cold {
-            self.journal(Revert::WarmKey(*acc, *key), || Event::WarmKey(*acc, *key));
+            self.journal(
+                || Revert::WarmKey(*acc, *key),
+                || Event::WarmKey(*acc, *key),
+            );
         }
         Some((current, cold))
     }
@@ -510,7 +517,7 @@ impl Cache {
         load: Option<impl FnOnce() -> Int>,
         mut accept: impl FnMut(Int, Int, bool) -> bool,
     ) -> Option<bool> {
-        let slot = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
+        let (slot, changed) = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
         let (current, original, cold) = (slot.current, slot.original, !slot.warm);
         if !accept(current, original, cold) {
             self.trace(|| {
@@ -524,9 +531,7 @@ impl Cache {
         }
         slot.warm = true;
         slot.current = val;
-        if let Some(entry) = self.accounts.get_mut(acc) {
-            entry.changed = true;
-        }
+        *changed = true;
         // The events and undo records of `get_with_warmth` followed by `put_warm`.
         self.trace(|| {
             Event::Get(Target::Store {
@@ -536,18 +541,24 @@ impl Cache {
             })
         });
         if cold {
-            self.journal(Revert::WarmKey(*acc, *key), || Event::WarmKey(*acc, *key));
+            self.journal(
+                || Revert::WarmKey(*acc, *key),
+                || Event::WarmKey(*acc, *key),
+            );
         }
-        self.journal(Revert::Store(*acc, *key, current), || {
-            Event::Put(
-                Target::Store {
-                    acc: *acc,
-                    key: *key,
-                    val: current,
-                },
-                val,
-            )
-        });
+        self.journal(
+            || Revert::Store(*acc, *key, current),
+            || {
+                Event::Put(
+                    Target::Store {
+                        acc: *acc,
+                        key: *key,
+                        val: current,
+                    },
+                    val,
+                )
+            },
+        );
         Some(true)
     }
 
@@ -557,7 +568,7 @@ impl Cache {
         key: &Int,
         load: Option<impl FnOnce() -> Int>,
     ) -> Option<(Int, Int, bool)> {
-        let slot = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
+        let (slot, _) = slot(&mut self.accounts, &self.warm_keys, acc, key, load)?;
         let (current, original, cold) = (slot.current, slot.original, !slot.warm);
         self.trace(|| {
             Event::Get(Target::Store {
@@ -581,15 +592,18 @@ impl Cache {
             entry.changed = true;
             (old, new)
         };
-        self.journal(Revert::Nonce(*acc, old), || {
-            Event::Put(
-                Target::Nonce {
-                    acc: *acc,
-                    val: old,
-                },
-                new,
-            )
-        });
+        self.journal(
+            || Revert::Nonce(*acc, old),
+            || {
+                Event::Put(
+                    Target::Nonce {
+                        acc: *acc,
+                        val: old,
+                    },
+                    new,
+                )
+            },
+        );
         new
     }
 
@@ -607,15 +621,18 @@ impl Cache {
             entry.changed = true;
             prev
         };
-        self.journal(Revert::Value(*acc, prev), || {
-            Event::Put(
-                Target::Value {
-                    acc: *acc,
-                    val: prev,
-                },
-                value,
-            )
-        });
+        self.journal(
+            || Revert::Value(*acc, prev),
+            || {
+                Event::Put(
+                    Target::Value {
+                        acc: *acc,
+                        val: prev,
+                    },
+                    value,
+                )
+            },
+        );
         prev
     }
 
@@ -637,15 +654,18 @@ impl Cache {
         if !prev_code.is_empty() {
             self.codes.entry(prev).or_insert_with(|| prev_code.clone());
         }
-        self.journal(Revert::Code(*acc, Some(prev_code), prev), || {
-            Event::Put(
-                Target::Code {
-                    acc: *acc,
-                    hash: prev,
-                },
-                hash,
-            )
-        });
+        self.journal(
+            || Revert::Code(*acc, Some(prev_code), prev),
+            || {
+                Event::Put(
+                    Target::Code {
+                        acc: *acc,
+                        hash: prev,
+                    },
+                    hash,
+                )
+            },
+        );
         // TODO: use code cache for by-hash lookups
         prev
     }
@@ -712,23 +732,28 @@ fn recycle(spare: &mut Vec<HashMap<Int, Slot>>, storage: &mut HashMap<Int, Slot>
     }
 }
 
-/// Returns the slot of `key` in `acc`'s storage. A missing slot is loaded with the value `load`
-/// returns, or `None` is returned without `load`; `None` is also returned if `acc` is not loaded.
-/// A missing slot of a fresh account (see [`AccountEntry::fresh`]) is zero, with or without
-/// `load`.
+/// Returns the slot of `key` in `acc`'s storage, with the account's [`AccountEntry::changed`]
+/// for a caller that writes the slot. A missing slot is loaded with the value `load` returns, or
+/// `None` is returned without `load`; `None` is also returned if `acc` is not loaded. A missing
+/// slot of a fresh account (see [`AccountEntry::fresh`]) is zero, with or without `load`.
 fn slot<'a>(
     accounts: &'a mut HashMap<Acc, AccountEntry>,
     warm_keys: &HashSet<(Acc, Int)>,
     acc: &Acc,
     key: &Int,
     load: Option<impl FnOnce() -> Int>,
-) -> Option<&'a mut Slot> {
-    let AccountEntry { storage, fresh, .. } = accounts.get_mut(acc)?;
+) -> Option<(&'a mut Slot, &'a mut bool)> {
+    let AccountEntry {
+        storage,
+        fresh,
+        changed,
+        ..
+    } = accounts.get_mut(acc)?;
     let fresh = *fresh;
     if load.is_none() && !fresh {
-        return storage.get_mut(key);
+        return Some((storage.get_mut(key)?, changed));
     }
-    Some(storage.entry(*key).or_insert_with(|| {
+    let slot = storage.entry(*key).or_insert_with(|| {
         let value = match load {
             Some(load) if !fresh => load(),
             _ => Int::ZERO,
@@ -738,7 +763,8 @@ fn slot<'a>(
             current: value,
             warm: preloaded_warm(warm_keys, acc, key),
         }
-    }))
+    });
+    Some((slot, changed))
 }
 
 /// Whether `key` of `acc` was warmed before its slot was loaded (by an access list).
@@ -780,16 +806,19 @@ impl State for Cache {
         let prev = slot.current;
         slot.current = val;
         entry.changed = true;
-        self.journal(Revert::Store(*acc, *key, prev), || {
-            Event::Put(
-                Target::Store {
-                    acc: *acc,
-                    key: *key,
-                    val: prev,
-                },
-                val,
-            )
-        });
+        self.journal(
+            || Revert::Store(*acc, *key, prev),
+            || {
+                Event::Put(
+                    Target::Store {
+                        acc: *acc,
+                        key: *key,
+                        val: prev,
+                    },
+                    val,
+                )
+            },
+        );
         Some(prev)
     }
 
@@ -812,9 +841,10 @@ impl State for Cache {
     fn tput(&mut self, acc: Acc, key: Int, val: Int) -> Option<Int> {
         let prev = self.transient.insert((acc, key), val);
         let old = prev.unwrap_or_default();
-        self.journal(Revert::Temp(acc, key, old), || {
-            Event::Put(Target::Temp { acc, key, val: old }, val)
-        });
+        self.journal(
+            || Revert::Temp(acc, key, old),
+            || Event::Put(Target::Temp { acc, key, val: old }, val),
+        );
         prev
     }
 
@@ -904,7 +934,7 @@ impl State for Cache {
     fn warm_acc(&mut self, acc: &Acc) -> bool {
         let cold = self.warm_accs.insert(*acc);
         if cold {
-            self.journal(Revert::WarmAcc(*acc), || Event::WarmAcc(*acc));
+            self.journal(|| Revert::WarmAcc(*acc), || Event::WarmAcc(*acc));
         }
         cold
     }
@@ -920,35 +950,44 @@ impl State for Cache {
             None => self.warm_keys.insert((*acc, *key)),
         };
         if cold {
-            self.journal(Revert::WarmKey(*acc, *key), || Event::WarmKey(*acc, *key));
+            self.journal(
+                || Revert::WarmKey(*acc, *key),
+                || Event::WarmKey(*acc, *key),
+            );
         }
         cold
     }
 
     fn create(&mut self, acc: Acc, info: Account) {
         if !info.nonce.is_zero() {
-            self.journal(Revert::Nonce(acc, Int::ZERO), || {
-                Event::Put(
-                    Target::Nonce {
-                        acc,
-                        val: Int::ZERO,
-                    },
-                    info.nonce,
-                )
-            });
+            self.journal(
+                || Revert::Nonce(acc, Int::ZERO),
+                || {
+                    Event::Put(
+                        Target::Nonce {
+                            acc,
+                            val: Int::ZERO,
+                        },
+                        info.nonce,
+                    )
+                },
+            );
         }
         if !info.value.is_zero() {
-            self.journal(Revert::Value(acc, Int::ZERO), || {
-                Event::Put(
-                    Target::Value {
-                        acc,
-                        val: Int::ZERO,
-                    },
-                    info.value,
-                )
-            });
+            self.journal(
+                || Revert::Value(acc, Int::ZERO),
+                || {
+                    Event::Put(
+                        Target::Value {
+                            acc,
+                            val: Int::ZERO,
+                        },
+                        info.value,
+                    )
+                },
+            );
         }
-        self.journal(Revert::Create(acc), || Event::Create(acc));
+        self.journal(|| Revert::Create(acc), || Event::Create(acc));
         let storage = self.spare_storage.pop().unwrap_or_default();
         if let Some(mut old) = self.accounts.insert(
             acc,
@@ -968,7 +1007,7 @@ impl State for Cache {
         // Journal only the first destruction: reverting a repeated one must not undo an
         // earlier destruction that is not being reverted.
         if self.destroyed.insert(*acc) {
-            self.journal(Revert::Delete(*acc), || Event::Delete(*acc));
+            self.journal(|| Revert::Delete(*acc), || Event::Delete(*acc));
         }
     }
 
@@ -997,7 +1036,7 @@ impl State for Cache {
     }
 
     fn log(&mut self, acc: &Acc, data: Buf, topics: Vec<Int>) {
-        self.journal(Revert::Log, || Event::Log(topics.clone(), data.clone()));
+        self.journal(|| Revert::Log, || Event::Log(topics.clone(), data.clone()));
         self.logs.push((*acc, data, topics));
     }
 
@@ -1198,18 +1237,24 @@ impl State for Cache {
         let prev = std::mem::replace(&mut slot.current, val);
         entry.changed = true;
         if cold {
-            self.journal(Revert::WarmKey(*acc, *key), || Event::WarmKey(*acc, *key));
+            self.journal(
+                || Revert::WarmKey(*acc, *key),
+                || Event::WarmKey(*acc, *key),
+            );
         }
-        self.journal(Revert::Store(*acc, *key, prev), || {
-            Event::Put(
-                Target::Store {
-                    acc: *acc,
-                    key: *key,
-                    val: prev,
-                },
-                val,
-            )
-        });
+        self.journal(
+            || Revert::Store(*acc, *key, prev),
+            || {
+                Event::Put(
+                    Target::Store {
+                        acc: *acc,
+                        key: *key,
+                        val: prev,
+                    },
+                    val,
+                )
+            },
+        );
         Some(prev)
     }
 

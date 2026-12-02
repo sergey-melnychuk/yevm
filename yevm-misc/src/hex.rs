@@ -26,6 +26,12 @@ impl<const N: usize> PartialEq for Hex<N> {
             diff |= word(a, i, false) ^ word(b, i, false);
             i += 8;
         }
+        if i < N && N >= 8 {
+            // The bytes left over, as the last word (which overlaps the one before it) rather
+            // than one at a time: an address then takes three loads a side, not six.
+            diff |= word(a, N - 8, false) ^ word(b, N - 8, false);
+            i = N;
+        }
         while i < N {
             diff |= u64::from(a[i] ^ b[i]);
             i += 1;
