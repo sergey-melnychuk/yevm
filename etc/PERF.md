@@ -10,8 +10,13 @@ speed.
 
 **Where it stands:** on mainnet blocks inside reth, yevm takes about **1.2×** evm2's time
 outside state reads on branch `amsterdam` (2.41× when that round started), and about
-**0.98–0.99×** on branch `maxperf` (1.06× before the fused instructions and the journal's
-smaller maps, on the same blocks). Its receipts match evm2's in every block on both.
+**0.92×** on branch `maxperf`: each engine's first execution of 1,000 consecutive blocks from
+a cold start, summed (0.915–0.920 in three rounds; see "First runs" below; the median block is
+at 0.92–0.93×). Its receipts and post-states match evm2's in every block on both.
+
+An earlier figure for `maxperf`, 0.98–0.99×, was each engine's fastest of three runs of a block
+after a warm-up over 300 blocks. Measured as first runs, that build stood at 0.96–0.97×, and
+at 1.00× as fastest runs without the warm-up.
 
 ---
 
@@ -46,6 +51,59 @@ cargo run --profile maxperf -p yevm-reth --bin exec-block -- <datadir> 26493712.
   p10 and p90 over the range.
 - Why outside state reads: both engines read the same database through the same reth
   provider, so read time is shared. It is reported, but left out of the ratio.
+
+### First runs (`maxperf`, from 129710c)
+
+A node executes a block once. The fastest of several runs of a block is the quiet figure, and
+it flatters whatever an engine keeps: a later run finds yevm's code fused, and its caches warm
+with exactly this block. From 129710c a range also reports each engine's **first** run of each
+block, and the `maxperf` figures from there on are those:
+
+```
+EXEC_BLOCK_PASSES=1 exec-block <datadir> 26541000..26541999
+```
+
+- **Nothing from an earlier run of the block.** What an engine has kept comes from the blocks
+  before it in the range, as in a node, and the range starts as a node does after a restart.
+  There is no warm-up.
+- **The cold reads go to a third engine.** The first engine to execute a block makes the
+  storage reads nobody made before it. On a history state those take hundreds of milliseconds
+  against tens for the execution, and the engine that made them also ran about twice as slow
+  outside the timed reads. `evm2-nc` now runs first on every block and takes them; `evm2` and
+  `yevm` follow, in an order that alternates from block to block.
+- **The KZG setup is loaded before the first block,** for both engines. evm2 (with c-kzg, as
+  reth builds it) took two to three seconds in the block that first verified a proof, and yevm
+  one second before 040cbb2.
+- **evm2 has the precompile cache reth's engine gives it** (from 67a0f53). The engine creates
+  its EVMs with a cache of precompile results that it keeps for the life of the node; the block
+  executor a configuration creates on its own has none, so until then `evm2` and `evm2-nc`
+  were the same engine. yevm keeps results of its own from 5e01b4b.
+- **Every engine keeps the bytecode it has read** (from 6686a22), as reth's execution cache
+  keeps it for a node. Read from the database for every block, the code an engine ran had
+  been decoded a moment before, inside a read that is not timed, and was still in the
+  processor's cache: an advantage for the engine that runs the decoded bytes (evm2) over the
+  one that runs a copy of its own (yevm's holds the fused instructions), which a node does not
+  give it. It was worth 2% of the ratio: 0.930, 0.930, 0.937 with the code kept against 0.953,
+  0.951, 0.954 with `EXEC_BLOCK_CODE_CACHE=0`, on 300 blocks.
+- **The engines no longer change each other's settings.** Both run bn254 on mcl, whose curve
+  and settings are global to the process. evm2 turns off mcl's check that a G2 point is in the
+  subgroup (it has a faster one); yevm set mcl up again when it first needed it, which turned
+  the check back on for evm2. Whichever came second decided what both paid for a pairing, and
+  yevm, which relied on mcl's check, accepted points outside the subgroup after evm2 had set
+  mcl up (f721c59 fixes that; a pairing with such a point must fail). yevm-reth now sets mcl
+  up once, in a fixed order, and yevm checks membership itself.
+- **Figure:** yevm's time outside state reads over evm2's, summed over the range, and the
+  median of the per-block ratios. The sum is what a node's throughput follows; it is lower than
+  the median because yevm gains most on the heaviest blocks.
+- **Noise:** three rounds of 1,000 blocks agree within 0.01 (the machine runs a node next to
+  them, and absolute times move by 10% from round to round). A range of 300 blocks resolves
+  about 0.01, so a change is measured in three rounds that alternate with its parent, and a
+  change worth less than that by sampling, per engine, the instructions each retires in its
+  timed runs (`perf record -e instructions` with call graphs: about 0.3% between runs).
+- **Cold start:** the first blocks of a range are the slowest for yevm relative to evm2: code
+  is fused only once it has run enough, and fusing is 2.2% of yevm's samples over the first
+  200 blocks. By hundreds of blocks, 67a0f53 measured 0.97–0.99, 0.95, 0.93 and then
+  0.90–0.94 for the other seven: a node that has been running is at the last figure.
 
 Profiles were taken with `perf record -e cpu_core/cycles/u --call-graph fp`, on a build with
 frame pointers and line tables. Samples were split into execution and database time at the
@@ -243,8 +301,43 @@ Summed over the 100 blocks, yevm's time outside state reads in the last row's ro
 0.971, 0.981 and 0.990 of evm2's (1.059, 1.052 and 1.059 for 705ead7 in the same rounds).
 Against `evm2-nc` the medians were 0.99, 0.99 and 0.98.
 
+The rows below are first runs (see "First runs"): yevm's time over evm2's, summed, with the
+median block in brackets. Ranges are 26541000..26541999 (1,000 blocks) or its first 300 blocks,
+three rounds each; rounds on 300 blocks alternate with the parent's binary.
+
+| Commit | Change | yevm/evm2, first runs |
+|--------|--------|-----------|
+| 4094576 | the build of the table above, measured this way | 0.969, 0.961, 0.967 (0.98) on 1,000 blocks; fastest of three runs without a warm-up: 0.99 (1.00) |
+| 040cbb2 | KZG proofs checked on blst with the pairing's two fixed points precomputed | 30% off a point evaluation; they are 0.2% of these blocks |
+| f721c59 | G2 subgroup membership checked by yevm itself; mcl set up once | 0.962, 0.954, 0.964 (0.99) on 300 blocks, 4094576 at 0.958, 0.975, 0.967 (1.00): a fix, and the end of the interference described above |
+| 43022ff | Frames kept built and set up in place; plain calls and returns made by `Evm::run`, without the generic step | 0.918, 0.924, 0.934 (0.96–0.97) on 300 blocks, parent at 0.970, 0.957, 0.943 (0.98–1.00) |
+| 5e01b4b | Precompile results kept for the process | (with 67a0f53) |
+| 67a0f53 | exec-block: evm2 with the cache reth's engine gives it | 0.927, 0.931, 0.928 (0.93–0.94) on 1,000 blocks |
+| 7f02707 | 23 more fused sequences (102 in all) | 0.7% fewer instructions retired; 0.944, 0.947, 0.950 on 300 blocks, parent at 0.950, 0.944, 0.951 |
+| 27f38f5 | One copy of the block header for a block's transactions | (with ffae5c2) |
+| ffae5c2 | No copy of every account a transaction loads | 0.5% fewer instructions retired |
+| 6686a22 | exec-block: every engine keeps the bytecode it has read | 0.919, 0.915, 0.920 (0.92–0.93) on 1,000 blocks; 0.932, 0.934 with the code read for every block |
+
+At 6686a22, two other ranges of 300 blocks measured 0.913 (26538000..26538299) and 0.920
+(26540000..26540299), one round each, every block matching.
+
 ### What paid off
 
+- **Frames kept built, and calls that skip the step (43022ff):** the largest gain since the
+  fused instructions, 3% of yevm's time. Entering and leaving frames took 6% of it: the
+  executor, the frame's setup, the generic step function and the call instructions. A frame
+  that ends now stays built above the live ones, and the next frame at its depth is set up in
+  it, keeping its stack, memory and buffers, and its code and jump table too when it is asked
+  to run the code it ran last. Plain calls (no value, a callee with code that is no precompile)
+  and RETURN, REVERT and STOP are made by `Evm::run` where the fast path stops: all checks
+  first, and anything that fails one goes to the generic path untouched, so the two only have
+  to agree where the direct one answers. The call's data goes from the caller's memory to the
+  frame, and the return data from the frame's memory to the caller, with no buffer between.
+  In the profile, calls and frames went from 1.8 times evm2's samples to under them.
+- **Measuring first runs (129710c, 67a0f53):** not a speedup, but it changed what counted. The
+  fastest-run figure hid the cost of fusing and of cold caches behind later runs, the warm-up
+  hid it again, and the two engines' shared library settings and the missing cache on evm2's
+  side moved the ratio by a percent or two in either direction (see "First runs").
 - **Fused instructions (9b6c098):** mainnet code is cold for the branch predictor. A block
   runs hundreds of contracts a little each, so the indirect jump that dispatches each
   instruction mispredicts often, and that is where the loop's time went: instruction for
@@ -382,7 +475,65 @@ Against `evm2-nc` the medians were 0.99, 0.99 and 0.98.
 
 ### On `maxperf`
 
-At 5555f3a, over 20 blocks of 26536000..26536099, six passes each after a warm-up of 200 blocks:
+At 6686a22, over the first runs of 26541000..26541199 (a cold start, so the worst 200 blocks
+for yevm), on one core:
+
+| Area | evm2 | yevm | yevm − evm2 |
+|------|-----:|-----:|-----:|
+| Interpreter core | 33421 | 28529 | −4892 |
+| Precompiles | 8303 | 7968 | −335 |
+| State (caches, maps) | 4863 | 7099 | +2236 |
+| Keccak | 2064 | 1939 | −125 |
+| Tx / block | 1050 | 1725 | +675 |
+| Calls / frames | 1737 | 1199 | −538 |
+| memcpy / memcmp | 1525 | 1445 | −80 |
+| Fusing | 22 | 1338 | +1316 |
+| Allocation | 1046 | 1099 | +53 |
+| Other | 391 | 10 | −381 |
+| **Total** | 54422 | 52351 | −2071 (0.962×; 0.899× of `evm2-nc`'s 58216) |
+
+Sampled per engine in two more such runs: yevm retires 0.81–0.82 of evm2's instructions and
+takes 0.95 of its cycles, with 1.13–1.14 times its last-level cache misses (and 0.92 of its
+branch mispredictions, in a run before the bytecode was kept). Its instructions are fewer by
+more than its time is: what it loses, it loses to memory, not to work.
+
+- **Interpreter:** 15% under evm2's, from the fused instructions.
+- **Calls and frames:** under evm2's since 43022ff (1.8 times evm2's before). evm2's figure
+  includes what the wrapper that caches its precompile results costs every call: `evm2-nc`,
+  whose wrapper caches nothing, has 1,407 samples here.
+- **Precompiles:** signature recovery is 6,300 samples in both, three quarters of the row and
+  12% of the total. evm2 spends 390 samples in SHA-256, where yevm's whole precompile
+  dispatch (which its SHA-256 is compiled into) takes 220, and yevm's KZG check takes 30% less
+  time than c-kzg's; both are small on these blocks.
+- **State (+4%):** the journal over the adapter's overlay, as before. The row also holds the
+  lookup of a frame's jump table (about 470 samples), one of the places where yevm misses the
+  cache outside the interpreter.
+- **Fusing (+2.5%):** the cold start; see the next table.
+- **Tx / block (+1.2%):** the commit's conversions, and the intrinsic gas computed twice.
+
+The same build over the first runs of the range's last 200 blocks, 26541800..26541999, after
+the 800 before them (here the warm-up stands for a node that has been running):
+
+| Area | evm2 | yevm | yevm − evm2 |
+|------|-----:|-----:|-----:|
+| Interpreter core | 35423 | 28895 | −6528 |
+| Precompiles | 10486 | 10191 | −295 |
+| State (caches, maps) | 5546 | 7929 | +2383 |
+| Keccak | 2289 | 2419 | +130 |
+| Tx / block | 1398 | 1901 | +503 |
+| Calls / frames | 2923 | 1304 | −1619 |
+| memcpy / memcmp | 1836 | 1650 | −186 |
+| Fusing | 7 | 422 | +415 |
+| Allocation | 1390 | 1392 | +2 |
+| Other | 440 | 12 | −428 |
+| **Total** | 61738 | 56115 | −5623 (0.909×; 0.821× of `evm2-nc`'s 68357) |
+
+Fusing is down to 0.8% of yevm's samples, and the interpreter is 18% under evm2's. evm2's
+calls and frames are 1,100 samples above `evm2-nc`'s here: the price of the precompile cache's
+wrapper, which a node pays.
+
+Before that, at 5555f3a, over 20 blocks of 26536000..26536099, six passes each after a warm-up
+of 200 blocks (fastest runs, as the figures were then):
 
 | Area | evm2 | yevm | yevm − evm2 |
 |------|-----:|-----:|-----:|
@@ -602,18 +753,24 @@ than the last 20%. `maxperf` took the first one; its own remaining options follo
 
 ### On `maxperf`
 
-At 0.98–0.99×, yevm is ahead by what its interpreter gains over what its state and frames
-lose. What is left on the losing side:
+yevm is ahead by what its interpreter gains (15–18% fewer samples than evm2's) over what its
+state and its work around each transaction lose. What is left:
 
-- **Reference counts per frame.** A frame clones and drops the header's `Arc`, the code's
-  `Bytes` and the jump table's `Arc`: six atomic operations, about 0.4%. Frames that borrowed
-  them from the executor would need lifetimes through `Evm`, `CallFrame` and `Executor`.
-- **CALL on the fast path.** Calls, creates and returns go through the generic path (about 2%
-  of yevm's time in `step`, the call instructions and `apply`). CALL is the instruction with
-  the most rules; a second implementation of it would have to be kept equal to the first.
-- **One state layer.** Reading through to the adapter's overlay instead of keeping a journal
-  of yevm's own would remove the second lookup of every first read (see "Flatter state cache"
-  above for what that costs).
+- **Signature recovery is 12% of both engines' time,** in the same library (libsecp256k1's
+  recovery, for the ECRECOVER precompile). Neither gains on the other there, and nothing else
+  is as large: a faster recovery would be the largest single step left for either.
+- **Dispatch is still about 40% of the interpreter.** With 102 sequences fused, 55% of the
+  instructions executed are still dispatched one by one, and the indirect jump mispredicts
+  often on code the predictor has not seen. The opcode byte has no values left for more
+  sequences; going further means a second table, or checks of gas and stack once per
+  straight-line block instead of once per instruction.
+- **One state layer (about 4% of yevm's time over evm2's).** yevm's journal sits on the
+  adapter's overlay of reth's state: an account or slot is looked up in both, and converted
+  between them, once per transaction that touches it.
+- **Fusing at a cold start.** 2.5% of yevm's time over the first 200 blocks after a start,
+  0.8% after 800; a node pays it once. Fusing only the code that ran, block by block, would need a
+  jump table that changes under the frames that share it.
+- **Calls with value, creations and calls to precompiles** still go through the generic step.
 - **Intrinsic gas once.** About 0.2%; the adapter would have to hand yevm its count of zero
   calldata bytes, or take yevm's.
 
