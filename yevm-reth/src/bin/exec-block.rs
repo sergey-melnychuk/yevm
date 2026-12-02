@@ -9,8 +9,9 @@
 //! Given a range `<block>..<last>` (inclusive), it executes every block in it with three engines:
 //! evm2 as reth's engine runs it, evm2 without the precompile result cache the engine gives it
 //! ("evm2-nc"), and yevm. It prints one line per block, sums each engine's time (total, in state
-//! reads, and the rest) and says whether the receipts and post-states agree. evm2's cache is
-//! kept for the range, as the node keeps it from block to block; yevm keeps its own.
+//! reads, and the rest) and says whether the receipts and post-states agree. Each engine keeps
+//! for the range what a node keeps for it from block to block: evm2 its precompile results
+//! (yevm keeps its own), and every engine the bytecode it has read.
 //!
 //! Two figures come out of a range, and they answer different questions:
 //!
@@ -25,6 +26,9 @@
 //!   set), the one least disturbed by other work on the machine. It is the quieter figure, and
 //!   it flatters whatever an engine caches: a later run of a block finds yevm's code fused and
 //!   evm2's precompile results cached (which is what evm2-nc is there to show).
+//!
+//! `EXEC_BLOCK_ONLY=<engine>` (evm2, evm2-nc or yevm) executes the range once with that engine
+//! alone, for `perf stat` to count what it does.
 //!
 //! `EXEC_BLOCK_WARMUP=<n>` first executes the n blocks before the range once with every engine,
 //! untimed, for the state of a node that has been running: the engines keep what they learned
@@ -41,12 +45,12 @@ static ALLOC: reth_ethereum::cli::allocator::Allocator =
     reth_ethereum::cli::allocator::new_allocator();
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, B256, U256, hex};
+use alloy_primitives::{Address, B256, U256, hex, map::B256Map};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, Database},
@@ -92,10 +96,15 @@ impl Reads {
     }
 }
 
-/// A database that counts and times the reads that reach it.
+/// The bytecode an engine has read, by code hash.
+type Codes = Rc<RefCell<B256Map<Bytecode>>>;
+
+/// A database that counts and times the reads that reach it. With `codes`, code is read once
+/// and kept there: see [`Kept`].
 struct Counted<D> {
     db: D,
     reads: Rc<Cell<Reads>>,
+    codes: Option<Codes>,
 }
 
 impl<D: Database> Counted<D> {
@@ -122,7 +131,16 @@ impl<D: Database> Database for Counted<D> {
     }
 
     fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
-        self.count(|reads| reads.code += 1, |db| db.get_code_by_hash(code_hash))
+        if let Some(codes) = &self.codes
+            && let Some(code) = codes.borrow().get(code_hash)
+        {
+            return Ok(code.clone());
+        }
+        let code = self.count(|reads| reads.code += 1, |db| db.get_code_by_hash(code_hash))?;
+        if let Some(codes) = &self.codes {
+            codes.borrow_mut().insert(*code_hash, code.clone());
+        }
+        Ok(code)
     }
 
     fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
@@ -198,13 +216,37 @@ fn state_before(factory: &Factory, block: u64) -> eyre::Result<StateProviderBox>
     Ok(BlockchainProvider::new(factory.clone())?.history_by_block_number(block - 1)?)
 }
 
-/// Executes `block` on `state` with `evm_config`'s engine. `kept` is where the engine keeps
-/// precompile results if it is evm2 with reth's factory: reth's engine hands every EVM it
-/// creates one such cache for the life of the node, and the block executor a configuration
-/// creates on its own gets none. (yevm keeps its own for the process; evm2-nc keeps none.)
+/// What a node keeps for an engine from block to block, which the state of one block read
+/// straight from the database does not give it.
+struct Kept<S> {
+    /// Precompile results, if the engine is evm2 with reth's factory: reth's engine hands
+    /// every EVM it creates one such cache for the life of the node, and the block executor a
+    /// configuration creates on its own gets none. (yevm keeps its own for the process;
+    /// evm2-nc keeps none.)
+    precompiles: PrecompileCacheMap<S>,
+    /// The bytecode the engine has read. reth keeps code by hash in its execution cache, so a
+    /// node's engine runs code that was decoded long ago. Read for every block, the code an
+    /// engine runs was decoded a moment before, inside the read that is not timed, and is
+    /// still in the processor's cache: which helps an engine that runs the decoded bytes
+    /// (evm2), and not one that runs its own copy of them (yevm). `EXEC_BLOCK_CODE_CACHE=0`
+    /// reads code for every block.
+    codes: Option<Codes>,
+}
+
+impl<S> Kept<S> {
+    fn new() -> Self {
+        let codes = std::env::var("EXEC_BLOCK_CODE_CACHE").map_or(true, |value| value != "0");
+        Self {
+            precompiles: PrecompileCacheMap::default(),
+            codes: codes.then(Codes::default),
+        }
+    }
+}
+
+/// Executes `block` on `state` with `evm_config`'s engine, which has `kept`.
 fn run<C: ConfigureEvm<Primitives = EthPrimitives>>(
     evm_config: &C,
-    kept: &PrecompileCacheMap<SpecFor<C>>,
+    kept: &Kept<SpecFor<C>>,
     state: StateProviderBox,
     block: &RecoveredBlock<Block>,
 ) -> eyre::Result<Run> {
@@ -212,11 +254,12 @@ fn run<C: ConfigureEvm<Primitives = EthPrimitives>>(
     let mut db = Counted {
         db: StateProviderDatabase::new(state.into_evm_state_provider()),
         reads: reads.clone(),
+        codes: kept.codes.clone(),
     };
     let start = Instant::now();
     // `executor_for_block`, with the precompile cache.
     let env = evm_config.evm_env(block.header())?;
-    let evm = evm_config.evm_with_precompile_cache(&mut db, env, kept.clone(), false);
+    let evm = evm_config.evm_with_precompile_cache(&mut db, env, kept.precompiles.clone(), false);
     let context = evm_config.context_for_block(block.sealed_block())?;
     let mut executor = evm_config
         .block_executor_factory()
@@ -248,7 +291,7 @@ fn run<C: ConfigureEvm<Primitives = EthPrimitives>>(
 #[inline(never)]
 fn measured<C: ConfigureEvm<Primitives = EthPrimitives>>(
     evm_config: &C,
-    kept: &PrecompileCacheMap<SpecFor<C>>,
+    kept: &Kept<SpecFor<C>>,
     state: StateProviderBox,
     block: &RecoveredBlock<Block>,
 ) -> eyre::Result<Run> {
@@ -410,25 +453,21 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
     load_kzg()?;
-    // evm2's precompile results, kept for the range as the node's engine keeps them; the other
-    // two engines do not use what they are handed.
-    let (kept, unused) = (
-        PrecompileCacheMap::<evm2::SpecId>::default(),
-        PrecompileCacheMap::<evm2::SpecId>::default(),
-    );
+    // What each engine keeps for the range, as in a node.
+    let kept: [Kept<evm2::SpecId>; 3] = [Kept::new(), Kept::new(), Kept::new()];
     for number in from.saturating_sub(warmup)..from {
         let block = factory
             .provider()?
             .recovered_block(number.into(), TransactionVariant::WithHash)?
             .ok_or_else(|| eyre::eyre!("block {number} is not in the datadir"))?;
-        run(&evm2, &kept, state_before(factory, number)?, &block)?;
+        run(&evm2, &kept[0], state_before(factory, number)?, &block)?;
         run(
             &evm2_uncached,
-            &unused,
+            &kept[1],
             state_before(factory, number)?,
             &block,
         )?;
-        run(&yevm, &unused, state_before(factory, number)?, &block)?;
+        run(&yevm, &kept[2], state_before(factory, number)?, &block)?;
     }
     if warmup > 0 {
         println!("warm-up: the {warmup} blocks before {from}, once with every engine");
@@ -462,9 +501,9 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
         let once = |engine: usize| -> eyre::Result<Run> {
             let state = state_before(factory, number)?;
             match engine {
-                0 => measured(&evm2, &kept, state, &block),
-                1 => measured(&evm2_uncached, &unused, state, &block),
-                _ => measured(&yevm, &unused, state, &block),
+                0 => measured(&evm2, &kept[0], state, &block),
+                1 => measured(&evm2_uncached, &kept[1], state, &block),
+                _ => measured(&yevm, &kept[2], state, &block),
             }
         };
         let order = if number % 2 == 0 {
@@ -552,6 +591,43 @@ fn range(factory: &Factory, from: u64, to: u64) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Executes blocks `from..=to` once each with one of [`ENGINES`] and nothing else, and prints
+/// its times: for counting what that engine does (instructions, branch misses) with `perf
+/// stat`, which counts a range's three engines together.
+fn alone(factory: &Factory, from: u64, to: u64, engine: &str) -> eyre::Result<()> {
+    let index = ENGINES
+        .iter()
+        .position(|name| *name == engine)
+        .ok_or_else(|| eyre::eyre!("EXEC_BLOCK_ONLY is one of {ENGINES:?}"))?;
+    let evm2 = EthEvmConfig::new(MAINNET.clone());
+    let evm2_uncached = EthEvmConfig::new_with_evm_factory(MAINNET.clone(), Uncached::default());
+    let yevm = YevmEvmConfig::new(MAINNET.clone());
+    load_kzg()?;
+    let kept = Kept::<evm2::SpecId>::new();
+    let mut totals = Totals::default();
+    for number in from..=to {
+        let block = factory
+            .provider()?
+            .recovered_block(number.into(), TransactionVariant::WithHash)?
+            .ok_or_else(|| eyre::eyre!("block {number} is not in the datadir"))?;
+        let state = state_before(factory, number)?;
+        let run = match index {
+            0 => measured(&evm2, &kept, state, &block),
+            1 => measured(&evm2_uncached, &kept, state, &block),
+            _ => measured(&yevm, &kept, state, &block),
+        }?;
+        totals.add(&run);
+    }
+    println!(
+        "{engine} alone, {} blocks {from}..={to}: {:.1} ms, {:.1} ms of it in state reads, {:.1} ms outside",
+        to - from + 1,
+        ms(totals.time),
+        ms(totals.db),
+        ms(totals.exec()),
+    );
+    Ok(())
+}
+
 fn main() -> eyre::Result<()> {
     let mut args = std::env::args().skip(1);
     let usage = "usage: exec-block <datadir> <block>[..<last>] [top]";
@@ -559,7 +635,11 @@ fn main() -> eyre::Result<()> {
     let blocks = args.next().ok_or_else(|| eyre::eyre!(usage))?;
     if let Some((from, to)) = blocks.split_once("..") {
         let db = RethDb::latest(datadir)?;
-        return range(db.factory(), from.parse()?, to.parse()?);
+        let (from, to) = (from.parse()?, to.parse()?);
+        return match std::env::var("EXEC_BLOCK_ONLY") {
+            Ok(engine) => alone(db.factory(), from, to, &engine),
+            Err(_) => range(db.factory(), from, to),
+        };
     }
     let number: u64 = blocks.parse()?;
     let top: usize = args
@@ -576,7 +656,7 @@ fn main() -> eyre::Result<()> {
         .ok_or_else(|| eyre::eyre!("block {number} is not in the datadir"))?;
     let evm2 = EthEvmConfig::new(MAINNET.clone());
     let yevm = YevmEvmConfig::new(MAINNET.clone());
-    let kept = PrecompileCacheMap::<evm2::SpecId>::default();
+    let kept = [Kept::<evm2::SpecId>::new(), Kept::new()];
 
     println!(
         "block {number}: {} txs, {:.2} Mgas",
@@ -592,11 +672,11 @@ fn main() -> eyre::Result<()> {
         for (name, result) in [
             (
                 "evm2",
-                run(&evm2, &kept, state_before(factory, number)?, &block),
+                run(&evm2, &kept[0], state_before(factory, number)?, &block),
             ),
             (
                 "yevm",
-                run(&yevm, &kept, state_before(factory, number)?, &block),
+                run(&yevm, &kept[1], state_before(factory, number)?, &block),
             ),
         ] {
             let result = result?;
@@ -710,6 +790,7 @@ macro_rules! prewarm {
                     state_before($factory, $number)?.into_evm_state_provider(),
                 ),
                 reads: reads.clone(),
+                codes: None,
             };
             let mut evm = $evm_config.evm_with_env(&mut db, env.clone());
             let error = evm
