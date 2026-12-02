@@ -37,14 +37,14 @@ alloy-eip7702 = { version = "0.6.3", features = ["k256"] }
 alloy-primitives = { version = "1.5", default-features = false, features = ["rlp"] }
 
 # Native builds run the heaviest precompiles on C/C++ libraries, as evm2 does, several times faster
-# than the pure-Rust ones: ecrecover on libsecp256k1, bn254 on mcl, KZG point evaluation on c-kzg
-# (blst). The browser and ESP32 builds keep k256, arkworks and kzg-rs.
+# than the pure-Rust ones: ecrecover on libsecp256k1, bn254 on mcl, KZG point evaluation on blst.
+# The browser and ESP32 builds keep k256, arkworks and kzg-rs.
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "espidf")))'.dependencies]
 secp256k1 = { version = "0.33", default-features = false, features = ["global-context", "recovery"] }
 # SHA3 hashes with alloy's keccak256 (cached in builds with `keccak-cache-global`); assembly here.
 alloy-primitives = { version = "1.5", default-features = false, features = ["asm-keccak"] }
 mcl_rust = { version = "1.2", default-features = false }
-c-kzg = { version = "2.1", default-features = false, features = ["std", "ethereum_kzg_settings"] }
+blst = { version = "0.3.15", default-features = false }
 
 [target.'cfg(any(target_arch = "wasm32", target_os = "espidf"))'.dependencies]
 # bn254 (precompiles 0x06-0x08) on arkworks 0.6; BLS12-381 above stays on 0.5.
@@ -57,6 +57,10 @@ kzg-rs = "0.2"
 ## TODO: consider `Call(Call, CallMode),` => `Call(Box<Call>, CallMode),`
 [lints.clippy]
 result_large_err = "allow"
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "espidf")))'.dev-dependencies]
+# Native tests check the KZG proof check against c-kzg, with proofs it computes.
+c-kzg = { version = "2.1", default-features = false, features = ["std", "ethereum_kzg_settings"] }
 
 [dev-dependencies]
 # Native tests check mcl against arkworks.

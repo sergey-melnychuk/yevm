@@ -9,8 +9,9 @@ mod p256verify;
 mod ripemd160;
 mod sha256;
 
-/// Loads what precompiles otherwise load on first use, the KZG trusted setup (hundreds of
-/// milliseconds), so that the first transaction calling them does not wait for it.
+/// Prepares what precompiles otherwise prepare on first use, so that the first transaction
+/// calling them does not wait for it: the fixed points of the KZG proof check (the whole trusted
+/// setup in the browser and ESP32 builds, hundreds of milliseconds).
 pub fn warm_up() {
     kzg::load_settings();
 }
