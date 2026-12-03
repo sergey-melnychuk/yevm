@@ -10,9 +10,9 @@ speed.
 
 **Where it stands:** on mainnet blocks inside reth, yevm takes about **1.2×** evm2's time
 outside state reads on branch `amsterdam` (2.41× when that round started), and about
-**0.92×** on branch `maxperf`: each engine's first execution of 1,000 consecutive blocks from
-a cold start, summed (0.915–0.920 in three rounds; see "First runs" below; the median block is
-at 0.92–0.93×). Its receipts and post-states match evm2's in every block on both.
+**0.86×** on branch `maxperf`: each engine's first execution of 1,000 consecutive blocks from
+a cold start, summed (0.855–0.863 in three rounds; see "First runs" below; the median block is
+at 0.86–0.87×). Its receipts and post-states match evm2's in every block on both.
 
 An earlier figure for `maxperf`, 0.98–0.99×, was each engine's fastest of three runs of a block
 after a warm-up over 300 blocks. Measured as first runs, that build stood at 0.96–0.97×, and
@@ -100,6 +100,17 @@ EXEC_BLOCK_PASSES=1 exec-block <datadir> 26541000..26541999
   about 0.01, so a change is measured in three rounds that alternate with its parent, and a
   change worth less than that by sampling, per engine, the instructions each retires in its
   timed runs (`perf record -e instructions` with call graphs: about 0.3% between runs).
+- **What the processor counts** (from f9f9934): a profile shows which function a cycle went to,
+  not why it was slow there. The engines are also compared by the processor's own counters,
+  sampled with call graphs like the cycles and split by engine and area the same way: the
+  pipeline slots retired, lost to mispredictions, left empty by the front end and not taken by
+  the back end (`uops_retired.slots`, `topdown.bad_spec_slots`, `idq_bubbles.core`,
+  `topdown.backend_bound_slots`), mispredicted indirect jumps, loads blocked on store forwarding
+  (`ld_blocks.store_forward`), cycles stalled on the instruction cache, and micro-operations
+  from the legacy decoder. The period goes inside each event, as in
+  `cpu_core/ld_blocks.store_forward,period=1009/u`: a `-c` after the events sets the period of
+  all of them. Counts repeat within 1–2% between runs, where the time of 200 blocks moves by 1%,
+  so a count shows what a change did when the time cannot.
 - **Cold start:** the first blocks of a range are the slowest for yevm relative to evm2: code
   is fused only once it has run enough, and fusing is 2.2% of yevm's samples over the first
   200 blocks. By hundreds of blocks, 67a0f53 measured 0.97–0.99, 0.95, 0.93 and then
@@ -317,12 +328,47 @@ three rounds each; rounds on 300 blocks alternate with the parent's binary.
 | 27f38f5 | One copy of the block header for a block's transactions | (with ffae5c2) |
 | ffae5c2 | No copy of every account a transaction loads | 0.5% fewer instructions retired |
 | 6686a22 | exec-block: every engine keeps the bytecode it has read | 0.919, 0.915, 0.920 (0.92–0.93) on 1,000 blocks; 0.932, 0.934 with the code read for every block |
+| 228922a | the same build a day later, in the rounds of the rows below | 0.912, 0.913 (0.92) on 1,000 blocks; 0.928, 0.938 on the first 200, sampled (a third round was disturbed) |
+| f9f9934 | Stack words written whole, one 32-byte store each | 0.910, 0.887, 0.891 on the first 200 blocks, sampled |
+| 8fc4b55 | Memory expansion checked without rounding the range's end to a word | (with 8c5f3f7) |
+| 8c5f3f7 | Fused instructions on a list of words, each written once | 0.871, 0.875, 0.882 on the first 200 blocks, sampled; **0.855, 0.863, 0.859 (0.86–0.87) on 1,000 blocks** |
+
+The rounds on the first 200 blocks alternate the three builds and run under the sampling of
+"What the processor counts"; those on 1,000 blocks alternate 8c5f3f7 with 228922a, unsampled.
+In the sampled rounds yevm's cycles were 0.957, 0.927 and 0.897 of evm2's for the three
+builds, each within 0.007 over its three rounds. Every block of every round matched evm2's
+receipts and post-state. The whole-word store is compiled for x86-64 only, so yevm-core's
+tests and the EEST state tests were also run on the bench machine, built with its features.
 
 At 6686a22, two other ranges of 300 blocks measured 0.913 (26538000..26538299) and 0.920
 (26540000..26540299), one round each, every block matching.
 
 ### What paid off
 
+- **Stack words written whole (f9f9934):** the processor's counters showed what no profile had.
+  In yevm's interpreter, 28 million loads per 200 blocks were blocked on store forwarding, ten
+  times evm2's. A load is served from the store buffer only by one store that covers it. Sums,
+  constants and flags come out of general registers and were written limb by limb, or as two
+  halves, and the instructions that move words (DUP, SWAP, AND, MSTORE) loaded them whole a
+  moment later: each such load waited about a dozen cycles for the stores to reach the cache. A
+  stack word is now written as one 32-byte store, which serves whatever reads it next, whole or
+  by limbs. Left to itself the compiler writes a vector it put together from two halves as two
+  stores, so the vector first passes through an empty assembly block, which hides where it came
+  from. Blocked loads in the interpreter fell to 5.8 million and yevm's time by 3%, for the
+  least code of any gain on the branch. This is for x86-64 with AVX; elsewhere words are written
+  as before.
+- **Fused instructions on a list of words (8c5f3f7):** a fused instruction ran its instructions
+  one after another on the stack, as the plain ones do. `PUSH1 x; ADD` wrote the constant to the
+  stack to read it back and overwrite it, and the checks of gas and stack came out as sixteen
+  instructions of flag arithmetic. The instructions of a sequence now expand over a list of the
+  words at the top of the stack, which the macro keeps while it expands: PUSH adds a word to the
+  list, DUP, SWAP and POP only reorder it, the others replace words by a value in registers, and
+  at the end the words that are not where the stack already has them are written, each once. A
+  comparison that a conditional jump consumes stays a `bool`, and a destination pushed for a
+  jump stays a constant: built as 256-bit words and tested again, they were a blocked load at
+  every such jump (the version without this was no faster than its parent). The interpreter
+  retires 11% fewer instructions, a tenth fewer of its micro-operations come through the legacy
+  decoder, and yevm's time fell by another 3%.
 - **Frames kept built, and calls that skip the step (43022ff):** the largest gain since the
   fused instructions, 3% of yevm's time. Entering and leaving frames took 6% of it: the
   executor, the frame's setup, the generic step function and the call instructions. A frame
@@ -356,10 +402,11 @@ At 6686a22, two other ranges of 300 blocks measured 0.913 (26538000..26538299) a
   closures borrowed them: the SSTORE gas check and the LOG topics. Giving the closures copies
   brought both back into registers. The rule: nothing in the loop may borrow a hot local.
 - **Words read back the way they were written:** a 256-bit load of a word just written as two
-  halves or four limbs waits for the stores to leave the store buffer. The loop reads such
-  words limb by limb. The same stall, in the journal: an undo record was put together on the
-  stack and then copied in wider pieces (38dd684); that copy was half of what a cold SLOAD
-  spent in its own function.
+  halves or four limbs waits for the stores to leave the store buffer. The loop read such words
+  limb by limb where it tested them (is a word zero, are two equal); the instructions that copy
+  words still loaded them whole until f9f9934, which writes them whole instead. The same stall,
+  in the journal: an undo record was put together on the stack and then copied in wider pieces
+  (38dd684); that copy was half of what a cold SLOAD spent in its own function.
 - **Small maps (42ce7bb):** the largest gain outside the interpreter, 1.5–2%. The journal's
   maps kept the capacity of the largest transaction they had served, and a hash map's entries
   lie all over its table: the few accounts and slots of a typical transaction, looked up in a
@@ -444,6 +491,26 @@ At 6686a22, two other ranges of 300 blocks measured 0.913 (26538000..26538299) a
   was kept because it does strictly less work and shortens the call instructions. The rest of
   the planned state redesign (warmth and original values kept in the account entry, about
   80,000 lookups) would be worth 0.1–0.3% at that cost, and was not done.
+- **Four changes that did what they were meant to (after 8c5f3f7).** Each was measured in
+  rounds that alternate the builds, on the first 200 blocks, and none moved the time; the
+  build without them measured 0.876, 0.861 and 0.883 in the same rounds.
+  - *Stack bounds as addresses:* `top` compared with a floor and a ceiling, instead of a depth
+    computed from two pointers. 1.5% fewer instructions retired in the interpreter; 0.875,
+    0.881, 0.881.
+  - *A conditional jump without a branch:* the next instruction selected by a conditional
+    move, so that only the dispatch is left to predict. As many mispredicted dispatches as
+    before; 0.867, 0.881, 0.885.
+  - *Fusing twice as soon* (`REPAID` 16): 2.4% fewer mispredicted dispatches, paid for by the
+    fusing; 0.883, 0.881, 0.882.
+  - *No tail merging* (`-C llvm-args=-enable-tail-merge=false`), so that every instruction
+    ends in a dispatch jump of its own: more mispredicted dispatches, not fewer, and more
+    instruction-cache stalls; 0.873 and 0.901 against 0.870 and 0.867.
+
+  The interpreter's time follows its mispredicted dispatches, about 60 cycles of it for each
+  in yevm and 65 in evm2, and none of the four removed any to speak of.
+- **More fused sequences.** The next 24 by the same greedy choice would remove 5% of the
+  dispatches left, 0.2% each, with 24 more handlers in an instruction cache the loop already
+  overflows, and the opcode byte has no values left for them.
 - **Threaded dispatch through LLVM's tail duplication.** With
   `-C llvm-args=-tail-dup-pred-size=1024 -C llvm-args=-tail-dup-succ-size=1024` LLVM copies the
   dispatch jump into every instruction's handler, which gives each its own predictor entry. It
@@ -475,8 +542,61 @@ At 6686a22, two other ranges of 300 blocks measured 0.913 (26538000..26538299) a
 
 ### On `maxperf`
 
-At 6686a22, over the first runs of 26541000..26541199 (a cold start, so the worst 200 blocks
-for yevm), on one core:
+At 8c5f3f7, over the first runs of 26541800..26541999 after the 800 blocks before them (the
+warm-up stands for a node that has been running), on one core:
+
+| Area | evm2 | yevm | yevm − evm2 |
+|------|-----:|-----:|-----:|
+| Interpreter core | 35837 | 25765 | −10072 |
+| Precompiles | 10601 | 10182 | −419 |
+| State (caches, maps) | 5514 | 7789 | +2275 |
+| Keccak | 2335 | 2322 | −13 |
+| memcpy / memcmp | 1723 | 1615 | −108 |
+| Tx / block | 1464 | 1539 | +75 |
+| Allocation | 1274 | 1308 | +34 |
+| Calls / frames | 3056 | 1290 | −1766 |
+| Fusing | 11 | 415 | +404 |
+| Other | 193 | 9 | −184 |
+| **Total** | 62008 | 52234 | −9774 (0.842×; 0.770× of `evm2-nc`'s 67795) |
+
+The same build from a cold start, over the first runs of 26541000..26541199, comes to 50,483
+samples against 55,907 (0.903×): its interpreter 26,444 against 34,399, its state 7,279
+against 5,021, and 1,351 samples of fusing.
+
+- **Interpreter:** 28% under evm2's in the running node, 23% at the cold start.
+- **Signature recovery** is 8,670 samples in both engines, a sixth of yevm's time now.
+- **State (+4%)** and **fusing** are where yevm is behind, as before.
+- **Tx / block:** the earlier tables counted the harness's own comparison of post-states,
+  which is not timed, as "Tx / block" for yevm and as "Other" for evm2. It is left out here,
+  and the two are level.
+
+What the processor counts in the same cold-start runs (pipeline slots: there are six a cycle,
+and each either retires an operation or is lost):
+
+| Slots | evm2 | yevm | evm2's interpreter | yevm's interpreter |
+|-------|-----:|-----:|-----:|-----:|
+| Retired | 31% | 26% | 28% | 18% |
+| Lost to mispredictions | 27% | 24% | 37% | 36% |
+| Left empty by the front end | 27% | 32% | 26% | 36% |
+| Not taken by the back end | 16% | 18% | 9% | 10% |
+| All, in billions | 65.5 | 58.8 | 41.0 | 31.5 |
+
+- **Dispatch:** yevm's interpreter makes 186 million indirect jumps over the 200 blocks and
+  mispredicts 47% of them (88 million); evm2's makes 292 million and mispredicts 37% (107
+  million). The fused instructions took out the jumps that were predicted. All told, each
+  engine's interpreter spends 60 to 65 cycles per mispredicted dispatch: its time is those,
+  and little else. Code that a block runs for the first time in a while has no history in
+  the predictor, and neither engine can do anything about that short of dispatching less.
+- **Front end:** most of what the front end leaves empty is the refill after a misprediction.
+  The rest is yevm's own: 90% of the instructions its interpreter retires are in 20 KiB of
+  code (23 KiB before 8c5f3f7), where evm2's are in 5.5 KiB, the instruction cache holds
+  32 KiB for everything, and a third of its micro-operations come through the legacy decoder
+  (a sixth of evm2's). Every fused sequence is a handler more.
+- **Back end:** yevm's interpreter lost 45% more slots here before f9f9934, to the loads
+  blocked on store forwarding.
+
+Before that, at 6686a22, over the first runs of 26541000..26541199 (a cold start, so the worst
+200 blocks for yevm), on one core:
 
 | Area | evm2 | yevm | yevm − evm2 |
 |------|-----:|-----:|-----:|
@@ -753,26 +873,39 @@ than the last 20%. `maxperf` took the first one; its own remaining options follo
 
 ### On `maxperf`
 
-yevm is ahead by what its interpreter gains (15–18% fewer samples than evm2's) over what its
-state and its work around each transaction lose. What is left:
+yevm is ahead by what its interpreter gains (23–28% fewer samples than evm2's) over what its
+state loses. What is left:
 
-- **Signature recovery is 12% of both engines' time,** in the same library (libsecp256k1's
-  recovery, for the ECRECOVER precompile). Neither gains on the other there, and nothing else
-  is as large: a faster recovery would be the largest single step left for either.
-- **Dispatch is still about 40% of the interpreter.** With 102 sequences fused, 55% of the
-  instructions executed are still dispatched one by one, and the indirect jump mispredicts
-  often on code the predictor has not seen. The opcode byte has no values left for more
-  sequences; going further means a second table, or checks of gas and stack once per
-  straight-line block instead of once per instruction.
+- **Signature recovery is an eighth to a sixth of yevm's time,** and as many samples in evm2:
+  the same library (libsecp256k1's recovery, for the ECRECOVER precompile). Neither gains on
+  the other there, and nothing else is as large: a faster recovery would be the largest
+  single step left for either.
+- **The interpreter's time is its mispredicted dispatches** (see "Where the remaining time
+  goes"): 47% of yevm's indirect jumps, on code the predictor has not seen lately. Changes
+  that leave their number alone no longer show (four did not, in "What did not"), and fused
+  sequences are at the end of what they give: the next 24 remove 5% of the dispatches left.
+  Fewer dispatches would now take code that is translated further than byte for byte (operands
+  resolved, stack moves gone), with the cost of translating it and of the memory it takes.
+- **Less code in the loop.** A third of the interpreter's micro-operations go through the
+  legacy decoder and its hot code is two thirds of the instruction cache. Handlers that share
+  their tails by design, rather than where the compiler finds them equal, would take less.
 - **One state layer (about 4% of yevm's time over evm2's).** yevm's journal sits on the
   adapter's overlay of reth's state: an account or slot is looked up in both, and converted
-  between them, once per transaction that touches it.
-- **Fusing at a cold start.** 2.5% of yevm's time over the first 200 blocks after a start,
-  0.8% after 800; a node pays it once. Fusing only the code that ran, block by block, would need a
-  jump table that changes under the frames that share it.
+  between them, once per transaction that touches it. The designs tried so far kept both
+  layers and none paid (see "What did not"); what is left is the adapter implementing yevm's
+  state on the overlay's own maps, without the journal's.
+- **Fusing at a cold start.** 2.7% of yevm's time over the first 200 blocks after a start,
+  0.8% after 800; a node pays it once. Fusing only the code that ran, block by block, would
+  need a jump table that changes under the frames that share it, and a way to keep an
+  undefined opcode of the contract from being taken for a fused one in the part not yet
+  fused.
 - **Calls with value, creations and calls to precompiles** still go through the generic step.
 - **Intrinsic gas once.** About 0.2%; the adapter would have to hand yevm its count of zero
   calldata bytes, or take yevm's.
+- **The whole binary's layout.** Both engines lose about 6% of their cycles to instruction
+  TLB misses, and 5–7% to instruction-cache misses, half of them outside their loops: hot
+  functions lie scattered over a binary of hundreds of megabytes. Profile-guided layout, or
+  huge pages for the code, would help both; which more was not measured.
 
 The earlier list:
 
