@@ -12,7 +12,9 @@ speed.
 outside state reads on branch `amsterdam` (2.41× when that round started), and about
 **0.86×** on branch `maxperf`: each engine's first execution of 1,000 consecutive blocks from
 a cold start, summed (0.855–0.863 in three rounds; see "First runs" below; the median block is
-at 0.86–0.87×). Its receipts and post-states match evm2's in every block on both.
+at 0.86–0.87×). Its receipts and post-states match evm2's in every block on both. On a second
+machine, a 64-bit Arm server, the same blocks give **0.875×** (see "A second machine" under
+the `maxperf` table).
 
 An earlier figure for `maxperf`, 0.98–0.99×, was each engine's fastest of three runs of a block
 after a warm-up over 300 blocks. Measured as first runs, that build stood at 0.96–0.97×, and
@@ -175,6 +177,10 @@ across runs.
   cargo believing a binary is up to date when it is not. Some early `maxperf` comparisons that
   switched back to an older tree measured the wrong build; the commits in the table were
   measured after the fix (copies get fresh timestamps).
+- **Left behind in the datadir:** when the node keeps part of its data in RocksDB, every
+  read-only open leaves a folder `rocksdb-secondary-tmp-<pid>` in the datadir, holding one log
+  file. reth removes it when its handle to that store is dropped, and that does not happen
+  before `exec-block` exits. A session of runs leaves hundreds; remove them afterwards.
 
 ---
 
@@ -342,6 +348,25 @@ tests and the EEST state tests were also run on the bench machine, built with it
 
 At 6686a22, two other ranges of 300 blocks measured 0.913 (26538000..26538299) and 0.920
 (26540000..26540299), one round each, every block matching.
+
+**A second machine** (at 5cbc0ce, which runs 8c5f3f7's code): a 64-bit Arm server with cores of
+one kind and no frequency scaling, which also runs a node. `exec-block` was built there with
+`-C target-cpu=native`, as on the bench machine (the repository's cargo configuration sets it
+for x86-64 Linux only), and run pinned to four cores. First runs, summed, with the median block
+in brackets; the two builds alternate:
+
+| Range | 228922a | 5cbc0ce |
+|-------|---------|---------|
+| 26541000..26541999, the bench machine (from the table above) | 0.912, 0.913 (0.92) | 0.855, 0.863, 0.859 (0.86–0.87) |
+| 26541000..26541999, Arm | 0.892, 0.893, 0.894 (0.90) | 0.875, 0.875, 0.875 (0.88) |
+| 26547000..26547999, Arm | 0.893, 0.893, 0.893 (0.89) | 0.873, 0.875, 0.874 (0.87) |
+
+Every block of every round matched evm2's receipts and post-state. Two things follow. The
+figure does not depend on the range: the two ranges are 0.001 apart on the machine quiet
+enough to tell. And it carries to another architecture, less the part written for x86-64:
+this round is worth 0.02 on Arm against 0.05, because a stack word is written whole only on
+x86-64 with AVX (yevm was further ahead on Arm before the round, at 0.893 against 0.912).
+Whether words written in pieces cost the same there has not been measured.
 
 ### What paid off
 
