@@ -16,6 +16,9 @@ at 0.86–0.87×). Its receipts and post-states match evm2's in every block on b
 machine, a 64-bit Arm server, the same blocks give **0.875×** (see "A second machine" under
 the `maxperf` table).
 
+The branch rests there for now. What is left, in the order to try it, is at the end, under
+"On `maxperf`: what to try next".
+
 An earlier figure for `maxperf`, 0.98–0.99×, was each engine's fastest of three runs of a block
 after a warm-up over 300 blocks. Measured as first runs, that build stood at 0.96–0.97×, and
 at 1.00× as fastest runs without the warm-up.
@@ -177,10 +180,11 @@ across runs.
   cargo believing a binary is up to date when it is not. Some early `maxperf` comparisons that
   switched back to an older tree measured the wrong build; the commits in the table were
   measured after the fix (copies get fresh timestamps).
-- **Left behind in the datadir:** when the node keeps part of its data in RocksDB, every
-  read-only open leaves a folder `rocksdb-secondary-tmp-<pid>` in the datadir, holding one log
-  file. reth removes it when its handle to that store is dropped, and that does not happen
-  before `exec-block` exits. A session of runs leaves hundreds; remove them afterwards.
+- **Left behind in the datadir (until c0b407b):** when the node keeps part of its data in
+  RocksDB, every read-only open left a folder `rocksdb-secondary-tmp-<pid>` in the datadir,
+  holding one log file. reth removes it when its last handle to that store is dropped, and a
+  watched read-only factory hands one to a thread that never ends. A session of runs left
+  hundreds. yevm-reth now removes the folder itself; binaries built before that still leave it.
 
 ---
 
@@ -847,7 +851,7 @@ went from 0.36 s to 0.077 s.
 
 Each step below would close part of the remaining gap. None was taken on the main line, because
 each would cost readability, portability or the no-`unsafe` rule, which matter more for yevm
-than the last 20%. `maxperf` took the first one; its own remaining options follow the list.
+than the last 20%. `maxperf` took the first one; what it has left to try follows the list.
 
 - **Raw-pointer stack, unchecked operand access.**
   - Gain: about 0.05×. It was built and measured (6bee1b4, 1.16×) and then removed.
@@ -896,41 +900,111 @@ than the last 20%. `maxperf` took the first one; its own remaining options follo
   - Gain: tighter numbers for the current state; nothing for the code.
   - When: worth doing before quoting a ratio more precise than "about 1.2×".
 
-### On `maxperf`
+### On `maxperf`: what to try next
 
-yevm is ahead by what its interpreter gains (23–28% fewer samples than evm2's) over what its
-state loses. What is left:
+The branch rests at 0.86× on x86-64 and 0.875× on Arm. yevm is ahead by what its interpreter
+gains (23–28% fewer samples than evm2's) over what its state loses. This is the list to pick
+it up from: what is left, the cheapest to settle first, each with the evidence for it and the
+first step that would show whether it pays.
 
-- **Signature recovery is an eighth to a sixth of yevm's time,** and as many samples in evm2:
-  the same library (libsecp256k1's recovery, for the ECRECOVER precompile). Neither gains on
-  the other there, and nothing else is as large: a faster recovery would be the largest
-  single step left for either.
-- **The interpreter's time is its mispredicted dispatches** (see "Where the remaining time
-  goes"): 47% of yevm's indirect jumps, on code the predictor has not seen lately. Changes
-  that leave their number alone no longer show (four did not, in "What did not"), and fused
-  sequences are at the end of what they give: the next 24 remove 5% of the dispatches left.
-  Fewer dispatches would now take code that is translated further than byte for byte (operands
-  resolved, stack moves gone), with the cost of translating it and of the memory it takes.
-- **Less code in the loop.** A third of the interpreter's micro-operations go through the
-  legacy decoder and its hot code is two thirds of the instruction cache. Handlers that share
-  their tails by design, rather than where the compiler finds them equal, would take less.
-- **One state layer (about 4% of yevm's time over evm2's).** yevm's journal sits on the
-  adapter's overlay of reth's state: an account or slot is looked up in both, and converted
-  between them, once per transaction that touches it. The designs tried so far kept both
-  layers and none paid (see "What did not"); what is left is the adapter implementing yevm's
-  state on the overlay's own maps, without the journal's.
+How a change is judged:
+
+- **Time,** as first runs in rounds that alternate with the parent's binary (see "First
+  runs"). The bench machine tells 0.01 apart in three rounds. The Arm machine of "A second
+  machine" tells 0.002 apart, at 90 seconds a round of 1,000 blocks, so a change worth half a
+  percent is seen there first.
+- **Counts,** where the time cannot tell (see "What the processor counts"): instructions
+  repeat within 0.3%, the other counters within 1–2%.
+- **Correctness** before either: the unit tests (the fused instructions are run against the
+  generic path, on random programs too), the EEST state and blockchain suites, and every block
+  of the range matching evm2's receipts and post-state. New interpreter code is worth one more
+  check, bugs injected into it one at a time: for 8c5f3f7 the tests caught 23 of 24, and the
+  last was in code nothing reached, which was removed.
+
+The list:
+
+- **Stack words written whole on Arm.**
+  - Why: on x86-64 it was worth 3% (f9f9934) and it is compiled only there. The round it
+    belongs to is worth 0.02 on Arm against 0.05.
+  - First step: read what the compiler emits on aarch64 for a handler that stores a result,
+    and for the loads of DUP, SWAP, AND and MSTORE. A register there holds 16 bytes, so a
+    word is two stores at best; what must not happen is a 16-byte load over two 8-byte
+    stores. If it does, write every word as two 16-byte stores, as `store_word` writes one of
+    32 bytes on x86-64, and see whether the limb reads of `limbs!` are still wanted there.
+  - Gain: not known. 3% if Arm cores block such loads as x86-64 ones do.
+  - Cost: a second body for `store_word`.
+- **The four changes that were neither faster nor slower** (in "What did not": stack bounds
+  as addresses, a conditional jump without a branch, fusing twice as soon, no tail merging).
+  - Why: each stayed inside the bench machine's 0.01, and the Arm machine tells 0.002 apart.
+  - First step: rebuild each (they are small, and described there) and run three rounds on
+    Arm.
+  - Gain: half a percent each at most. What holds on Arm still has to show in the counts on
+    x86-64.
+- **The loads still blocked.** yevm's interpreter is left with 5.8 million per 200 blocks;
+  evm2's has 2.7 million.
+  - First step: sample `ld_blocks.store_forward` by handler again and read the handlers at
+    the top.
+  - Gain: 0.4% at most, by what the first 22 million were worth.
+- **Less code in the loop.**
+  - Why: yevm's interpreter leaves 36% of its pipeline slots empty at the front end, evm2's
+    26%. 90% of its instructions are in 20 KiB of code against 5.5 KiB, and a third of its
+    micro-operations come through the legacy decoder against a sixth.
+  - First step: disassemble the handlers and see what repeats in them (each one's exits for
+    out of gas and stack errors, the slow half of memory expansion). Move what repeats out of
+    line, once, and count `idq.mite_uops` and `icache_data.stalls` in the interpreter. Handlers
+    that share their tails by design, rather than where the compiler finds them equal, come
+    after that.
+  - Gain: the ten points are 5% of all of yevm's slots, and most empty slots are the refill
+    after a misprediction, so less than that.
+  - Cost: handlers written for size as well as for speed.
+- **Fewer dispatches, by translating code further.**
+  - Why: the interpreter's time is its mispredicted dispatches (see "Where the remaining time
+    goes"): 88 million per 200 blocks, 47% of its indirect jumps, about 60 cycles each, on
+    code the predictor has not seen lately. Changes that leave their number alone no longer
+    show, and fused sequences are at the end of what they give: the next 24 remove 5% of the
+    dispatches left, and the opcode byte has no values left for them.
+  - What: code translated further than byte for byte, once per code hash. Operands are
+    resolved, and the stack moves (PUSH, DUP, SWAP, POP) are folded into the instructions
+    that use the words, so that only the instructions that compute are dispatched.
+  - First step: before building any of it, count what share of the dispatches left after
+    fusing are stack moves, over the same 200 blocks. That share is the ceiling.
+  - Cost: the largest on this list. Time to translate at a cold start (fusing is already 2.7%
+    of the first 200 blocks), memory per contract, and a second form of the code to keep
+    equal to the first.
+- **One state layer.**
+  - Why: about 4% of yevm's time over evm2's. yevm's journal sits on the adapter's overlay of
+    reth's state: an account or slot is looked up in both, and converted between them, once
+    per transaction that touches it.
+  - What: the designs tried so far kept both layers and none paid (see "What did not"). What
+    is left is the adapter implementing yevm's state on the overlay's own maps, without the
+    journal's.
+  - Gain: the 4% at most. "Account lookups per operation" has the counts to size it by.
 - **Fusing at a cold start.** 2.7% of yevm's time over the first 200 blocks after a start,
   0.8% after 800; a node pays it once. Fusing only the code that ran, block by block, would
   need a jump table that changes under the frames that share it, and a way to keep an
   undefined opcode of the contract from being taken for a fused one in the part not yet
   fused.
 - **Calls with value, creations and calls to precompiles** still go through the generic step.
+  First step: count how many of a range's calls they are.
 - **Intrinsic gas once.** About 0.2%; the adapter would have to hand yevm its count of zero
   calldata bytes, or take yevm's.
 - **The whole binary's layout.** Both engines lose about 6% of their cycles to instruction
   TLB misses, and 5–7% to instruction-cache misses, half of them outside their loops: hot
   functions lie scattered over a binary of hundreds of megabytes. Profile-guided layout, or
-  huge pages for the code, would help both; which more was not measured.
+  huge pages for the code, would help both, and a node either way; it moves the ratio only if
+  it helps one more, which was not measured. First step: a profile-guided build from a run of
+  the range, with both engines measured.
+- **`target-cpu=native` for Arm Linux.** The cargo configuration sets it for x86-64 Linux and
+  for macOS on Arm; the Arm figures here had it passed by hand. What a build without it loses
+  there was not measured.
+- **Signature recovery** is an eighth to a sixth of yevm's time, and as many samples in evm2:
+  the same library (libsecp256k1's recovery, for the ECRECOVER precompile). Neither gains on
+  the other there, so it does not move the ratio, and nothing else is as large: a faster
+  recovery would be the largest single step left for a node on either engine.
+
+Not to be tried again without a new reason: what is under "What did not", and above all more
+fused sequences, threaded dispatch by tail duplication, and a journal kept across a block's
+transactions.
 
 The earlier list:
 
