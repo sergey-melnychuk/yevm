@@ -74,6 +74,34 @@ pub type Factory = ProviderFactory<NodeTypesWithDBAdapter<EthereumNode, Database
 pub type Provider =
     DatabaseProviderRO<DatabaseEnv, NodeTypesWithDBAdapter<EthereumNode, DatabaseEnv>>;
 
+/// The folder a read-only open leaves in the datadir, removed when this is dropped.
+///
+/// reth opens the node's RocksDB store as a secondary instance, which needs a folder of its own
+/// for a log file: `rocksdb-secondary-tmp-<pid>`, next to the store. reth removes the folder
+/// when the last handle to the store is dropped, but a watched read-only factory (the default
+/// `ReadOnlyConfig`) gives a clone of itself to its `ro-sync` thread, which runs until the
+/// process exits, so that never happens: every process that opened a datadir left a folder
+/// behind. Removing it under that thread is harmless: the instance holds nothing there but the
+/// open log file.
+///
+/// Create it before the open and drop it after the factory.
+pub struct SecondaryDir(PathBuf);
+
+impl SecondaryDir {
+    /// The folder reth creates for a read-only open with `config`.
+    pub fn of(config: &ReadOnlyConfig) -> Self {
+        let store = &config.rocksdb_dir;
+        let name = format!("rocksdb-secondary-tmp-{}", std::process::id());
+        Self(store.parent().unwrap_or(store).join(name))
+    }
+}
+
+impl Drop for SecondaryDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// `open_read_only()` requires a `reth_tasks::Runtime`, and `Runtime::test()`
 /// -- reth's own "lightweight" constructor -- still unconditionally builds
 /// *eight* separate rayon thread pools (`cpu`, `rpc`, `storage`, two proof
@@ -156,6 +184,8 @@ pub struct RethDb {
     /// measurable cost if paid once per call instead of once per process.
     /// Re-opened by [`RethDb::refresh_provider`] (and so by `pin`).
     provider: Mutex<Provider>,
+    /// Last, so it is dropped after the handles above.
+    _secondary: SecondaryDir,
 }
 
 impl RethDb {
@@ -173,9 +203,11 @@ impl RethDb {
         // live node's writes (static files, checkpoints) instead of
         // freezing a view from process start. This is the mode reth's own
         // docs recommend when a node is actively running alongside.
+        let config = ReadOnlyConfig::from_datadir(datadir);
+        let secondary = SecondaryDir::of(&config);
         let factory = EthereumNode::provider_factory_builder().open_read_only(
             spec.into(),
-            ReadOnlyConfig::from_datadir(datadir),
+            config,
             runtime,
         )?;
         let provider = factory.provider().context("reth: provider")?;
@@ -186,6 +218,7 @@ impl RethDb {
             factory,
             state: Mutex::new(Some(state)),
             provider: Mutex::new(provider),
+            _secondary: secondary,
         })
     }
 
@@ -628,3 +661,43 @@ where
 impl silt_cache::sim::Prefetch for RethDb {}
 
 impl<P: Send + Sync> silt_cache::sim::Prefetch for StateChain<P> {}
+
+#[cfg(test)]
+mod tests {
+    use reth_ethereum::provider::providers::RocksDBProvider;
+
+    use super::*;
+
+    /// The folder is where reth puts it, and the instance works on without it.
+    #[test]
+    fn the_folder_of_a_read_only_open_is_removed() {
+        let datadir = std::env::temp_dir().join(format!("yevm-reth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&datadir);
+        std::fs::create_dir_all(&datadir).unwrap();
+        let config = ReadOnlyConfig::from_datadir(&datadir);
+        // The store a node would have written.
+        let node = RocksDBProvider::builder(&config.rocksdb_dir)
+            .with_default_tables()
+            .build()
+            .unwrap();
+
+        let secondary = SecondaryDir::of(&config);
+        let folder = secondary.0.clone();
+        assert!(!folder.exists());
+        let store = RocksDBProvider::builder(&config.rocksdb_dir)
+            .with_default_tables()
+            .with_read_only(true)
+            .build()
+            .unwrap();
+        assert!(folder.join("LOG").exists(), "reth keeps its log elsewhere");
+
+        // Dropped with the instance still open, as it is under the `ro-sync` thread.
+        drop(secondary);
+        assert!(!folder.exists());
+        store.try_catch_up_with_primary().unwrap();
+
+        drop(store);
+        drop(node);
+        std::fs::remove_dir_all(&datadir).unwrap();
+    }
+}

@@ -108,11 +108,11 @@ fn main() -> eyre::Result<()> {
     let datadir = std::env::var("RETH_DATADIR")?;
     let spec = ChainSpecBuilder::mainnet().build();
     let runtime = reth_ethereum::tasks::Runtime::test();
-    let factory = EthereumNode::provider_factory_builder().open_read_only(
-        spec.into(),
-        ReadOnlyConfig::from_datadir(datadir),
-        runtime,
-    )?;
+    let config = ReadOnlyConfig::from_datadir(datadir);
+    // Declared before the factory, so dropped after it: removes the folder the open leaves.
+    let _secondary = yevm_reth::SecondaryDir::of(&config);
+    let factory =
+        EthereumNode::provider_factory_builder().open_read_only(spec.into(), config, runtime)?;
 
     let provider = factory.provider()?;
     let state_provider = factory.latest()?;
