@@ -14,7 +14,9 @@ outside state reads on branch `amsterdam` (2.41× when that round started), and 
 a cold start, summed (0.855–0.863 in three rounds; see "First runs" below; the median block is
 at 0.86–0.87×). Its receipts and post-states match evm2's in every block on both. On a second
 machine, a 64-bit Arm server, the same blocks give **0.875×** (see "A second machine" under
-the `maxperf` table).
+the `maxperf` table). Those figures are against the evm2 of reth 2.11.0, the
+newest release; against **evm2 1.0.0**, which is faster, it is **0.91×** on stable Rust and
+0.92× on nightly (see "Against evm2 1.0.0").
 
 The branch rests there for now. What is left, in the order to try it, is at the end, under
 "On `maxperf`: what to try next".
@@ -371,6 +373,39 @@ enough to tell. And it carries to another architecture, less the part written fo
 this round is worth 0.02 on Arm against 0.05, because a stack word is written whole only on
 x86-64 with AVX (yevm was further ahead on Arm before the round, at 0.893 against 0.912).
 Whether words written in pieces cost the same there has not been measured.
+
+**Against evm2 1.0.0** (at 1f8f34e). evm2 1.0.0 came out on 3 December 2026. Every figure
+above is against the evm2 that reth 2.11.0 pins (66687c1, of 10 November), which is 69 commits
+older. One of those commits adds a way to dispatch instructions, `match`, and 1.0.0 selects it
+on stable Rust for x86-64 and Arm in place of `packed` (its build script: where it measured
+faster). On nightly Rust it selects its tail-call backend, as before. reth builds its releases
+on stable Rust, and evm2's JIT is off unless a node is started with `--jit`.
+
+reth 2.11.0 does not compile against evm2 1.0.0. `etc/evm2-1.0.0/setup.sh` sets a checkout up
+for the comparison: a copy of reth 2.11.0 with the edits reth itself made for the evm2
+revisions up to 1.0.0 (three source files), evm2 at v1.0.0, and the one line of yevm-reth's
+executor that the same change of evm2's interface asks for. yevm is the same code in every
+row. Built with Rust 1.100.1, which evm2 1.0.0 needs, on the bench machine; first runs of
+26555000..26555999 (1,000 blocks, 280,131 transactions), summed, with the median block in
+brackets; the builds of a set of rounds alternate. The backend is the one each build's evm2
+reported selecting.
+
+| evm2 | Rust | evm2's backend | yevm/evm2, first runs |
+|------|------|----------------|-----------|
+| 66687c1, as in reth 2.11.0 | 1.100.1 | packed | 0.858, 0.861, 0.860 (0.86–0.87) |
+| 1.0.0 | 1.100.1 | match | 0.919, 0.913, 0.909 (0.91–0.92) in the rounds of the row above; 0.911, 0.916 (0.91) in those of the row below |
+| 1.0.0 | nightly 1.101 (both engines) | tail calls | 0.922, 0.923 (0.93) |
+
+Every block of every run matched evm2's receipts and post-state.
+
+- **evm2 1.0.0 takes about 6% less time than the evm2 of reth 2.11.0** on these blocks (0.86
+  against 0.914). How much of that is the new backend and how much the other commits was not
+  separated: a build of 1.0.0 with `EVM2_DISPATCH_BACKEND=packed` would tell.
+- **yevm is 8.5% ahead of evm2 1.0.0 built as reth builds it,** and 8% ahead of it on nightly
+  Rust, where evm2 dispatches by tail calls and yevm is compiled by the same nightly. In the
+  rounds that alternate the two, evm2 took 22.8 and 22.9 s with tail calls against 23.5 and
+  23.0 s with `match`: its nightly backend is worth 3% at most here.
+- **Not measured:** evm2's JIT, and Arm (the second machine was not reachable that day).
 
 ### What paid off
 

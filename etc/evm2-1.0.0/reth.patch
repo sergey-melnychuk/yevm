@@ -1,0 +1,116 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -434,9 +434,9 @@
+ reth-zstd-compressors = { version = "0.8.2", default-features = false }
+ 
+ # evm2
+-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
+-evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
+-evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
++evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "6ebb43443d0c93853dd94d1b9cfd6a5ee6a97e69", default-features = false }
++evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "6ebb43443d0c93853dd94d1b9cfd6a5ee6a97e69", default-features = false }
++evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "6ebb43443d0c93853dd94d1b9cfd6a5ee6a97e69", default-features = false }
+ 
+ # eth
+ alloy-dyn-abi = "1.6.1"
+@@ -673,9 +673,9 @@
+ # evm2 is patched through its pre-transfer URL, which redirects to alloy-rs/evm2, because Cargo
+ # rejects a patch from the same source.
+ [patch."https://github.com/alloy-rs/evm2"]
+-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+-evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+-evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
++evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "6ebb43443d0c93853dd94d1b9cfd6a5ee6a97e69" }
++evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "6ebb43443d0c93853dd94d1b9cfd6a5ee6a97e69" }
++evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "6ebb43443d0c93853dd94d1b9cfd6a5ee6a97e69" }
+ 
+ [patch.crates-io]
+ # reth-core
+--- a/crates/ethereum/evm/src/execution.rs
++++ b/crates/ethereum/evm/src/execution.rs
+@@ -535,10 +535,10 @@
+         let requests = block_requests_from_receipts(
+             SpecId::PRAGUE,
+             BlockExecutionContext {
+-                system_calls: Some(BlockSystemCalls {
++                system_calls: BlockSystemCalls {
+                     parent_hash: B256::ZERO,
+                     parent_beacon_block_root: Some(B256::ZERO),
+-                }),
++                },
+                 ommers: None,
+                 withdrawals: None,
+                 deposit_contract_address: None,
+--- a/crates/rpc/rpc/src/otterscan.rs
++++ b/crates/rpc/rpc/src/otterscan.rs
+@@ -448,13 +448,13 @@
+         while selfdestructs.last().is_some_and(|entry| entry.depth > trace.depth as u32) {
+             entries.push(selfdestructs.pop().expect("checked above"));
+         }
+-        if let Some(to) = trace.selfdestruct_refund_target {
++        if let Some(to) = trace.selfdestruct_refund_target() {
+             selfdestructs.push(TraceEntry {
+                 r#type: "SELFDESTRUCT".to_string(),
+                 depth: trace.depth as u32 + 1,
+-                from: trace.selfdestruct_address.unwrap_or(trace.address),
++                from: trace.selfdestruct_address().unwrap_or(trace.address),
+                 to,
+-                value: trace.selfdestruct_transferred_value,
++                value: trace.selfdestruct_transferred_value(),
+                 input: Bytes::new(),
+                 output: Bytes::new(),
+             });
+@@ -486,7 +486,10 @@
+         evm::{AccountInfo, InMemoryDB},
+         SpecId,
+     };
+-    use evm2_inspectors::tracing::{types::CallTrace, TracingInspector};
++    use evm2_inspectors::tracing::{
++        types::{CallTrace, SelfdestructTrace},
++        TracingInspector,
++    };
+     use reth_chainspec::MAINNET;
+     use reth_evm::{ConfigureEvm, Evm};
+     use reth_evm_ethereum::{EthEvmConfig, EthEvmEnv};
+@@ -855,9 +858,13 @@
+                 trace: CallTrace {
+                     depth,
+                     address: Address::with_last_byte(idx as u8),
+-                    selfdestruct_address: (idx < 3).then_some(Address::with_last_byte(idx as u8)),
+-                    selfdestruct_refund_target: (idx < 3).then_some(Address::with_last_byte(0xff)),
+-                    selfdestruct_transferred_value: (idx < 3).then_some(U256::ZERO),
++                    selfdestruct: (idx < 3).then(|| {
++                        Box::new(SelfdestructTrace {
++                            address: Some(Address::with_last_byte(idx as u8)),
++                            refund_target: Some(Address::with_last_byte(0xff)),
++                            transferred_value: Some(U256::ZERO),
++                        })
++                    }),
+                     ..Default::default()
+                 },
+                 ..Default::default()
+--- a/crates/evm/evm/src/execute.rs
++++ b/crates/evm/evm/src/execute.rs
+@@ -177,17 +177,14 @@
+     fn transact_with_inspector<I: evm2::Inspector<T> + 'a>(
+         &mut self,
+         transaction: &Recovered<Self::Transaction>,
+-        inspector: I,
++        mut inspector: I,
+     ) -> Result<(I, evm2::TxResultWithState<T>), BlockExecutionError> {
+-        // TODO(dani): use either `&mut Inspector` or `clear_inspector_as`.
+-        evm2::Evm::set_inspector(self, inspector);
+-        let result = evm2::Evm::transact(self, transaction)
++        // Borrow the inspector for this call instead of installing it and casting it back out:
++        // evm2 stores a `Box<dyn Inspector<T>>` as is, so the box it returns is not always an `I`.
++        let result = evm2::Evm::transact_with_inspector(self, transaction, &mut inspector)
+             .map(|executed| executed.detach())
+             .map_err(map_handler_error);
+-        let inspector = self.clear_inspector().expect("inspector was set before execution");
+-        // SAFETY: the boxed inspector was created from `I` immediately above and was not replaced.
+-        let inspector = unsafe { Box::from_raw(Box::into_raw(inspector).cast::<I>()) };
+-        result.map(|result| (*inspector, result))
++        result.map(|result| (inspector, result))
+     }
+ 
+     fn set_inspector<I: evm2::Inspector<T> + 'a>(&mut self, inspector: I) {
