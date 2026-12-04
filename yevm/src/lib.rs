@@ -32,8 +32,8 @@
 //!
 //!     let traces: Vec<Trace> = receiver.collect().await;
 //!     let alerts = analyse(&traces);
-//!     for swap in &alerts.proxy_swaps {
-//!         eprintln!("proxy swap detected: {swap:?}");
+//!     for upgrade in &alerts.proxy_upgrades {
+//!         eprintln!("proxy upgrade detected: {upgrade:?}");
 //!     }
 //!     Ok(())
 //! }

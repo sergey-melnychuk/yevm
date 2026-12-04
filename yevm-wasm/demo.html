@@ -20,7 +20,7 @@
     <pre id="out"></pre>
 
     <script type="module">
-        import init, { hello, call, pick, run } from './pkg/yevm_wasm.js';
+        import init, { hello, call, pick, run, empty } from './pkg/yevm_wasm.js';
         await init();
 
         var running = false;
@@ -47,7 +47,8 @@
             try {
                 console.log('URL', url);
                 console.log('txn', txn);
-                const stream = await run(url, txn, 1);
+                // 1 << 1: the steps only (trace::filter::STEP)
+                const stream = await run(url, txn, 1 << 1, empty());
                 var len = 0;
                 let step;
                 const t0 = performance.now();

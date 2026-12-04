@@ -586,7 +586,8 @@ async function simulateCard(item) {
     const urls = await loadChains();
     const url = urls[cid];
     if (!url) throw new Error(`no RPC configured for chain ${tx.chainId}`);
-    const EVENT_FILTER = 0xFFFFFFFF - 1; // exclude STEP events
+    // trace::filter::TOP: every event but the tags (bit 0) and the steps (bit 1)
+    const EVENT_FILTER = 0xFFFFFFFF - 0b11;
     const stream = await wasmExecute(url, item.call, tx, EVENT_FILTER, block);
     const traces = [];
     for (;;) {
@@ -1040,8 +1041,8 @@ function renderAnalysis(a, chainId) {
   const amt = (token, v) => _fmtAmount(token, v, chainId);
   const sections = [];
 
-  if (a.proxySwaps?.length) {
-    sections.push(a.proxySwaps.map(s => `
+  if (a.proxyUpgrades?.length) {
+    sections.push(a.proxyUpgrades.map(s => `
       <div class="an-row warn">
         <span class="an-label red">⚠ Proxy implementation replaced</span>
         <span class="an-addr">${acc(s.proxy)}</span>

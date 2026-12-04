@@ -864,23 +864,26 @@ await init();
 
 /* ── Filter constants (mirror trace::filter) ──────────────── */
 const F = {
-  STEP:       1 << 0,
-  CALL:       1 << 1,
-  RETURN:     1 << 2,
-  REVERT:     1 << 3,
-  HALT:       1 << 4,
-  GET:        1 << 5,
-  PUT:        1 << 6,
-  LOG:        1 << 7,
-  CREATE:     1 << 8,
-  DELETE:     1 << 9,
-  MOVE:       1 << 10,
-  FEE:        1 << 11,
-  HASH:       1 << 12,
-  CODE:       1 << 13,
+  TAG:        1 << 0,
+  STEP:       1 << 1,
+  CALL:       1 << 2,
+  RETURN:     1 << 3,
+  REVERT:     1 << 4,
+  HALT:       1 << 5,
+  GET:        1 << 6,
+  PUT:        1 << 7,
+  LOG:        1 << 8,
+  CREATE:     1 << 9,
+  DELETE:     1 << 10,
+  MOVE:       1 << 11,
+  FEE:        1 << 12,
+  HASH:       1 << 13,
+  CODE:       1 << 14,
 };
-F.TOP        = F.CALL | F.RETURN | F.REVERT | F.HALT | F.CREATE | F.DELETE | F.LOG | F.FEE | F.GET | F.PUT | F.HASH | F.CODE;
 F.ALL        = 0xFFFFFFFF;
+F.TOP        = (F.ALL & ~(F.TAG | F.STEP)) >>> 0;
+// What the page asks for: every event but the tags, with the steps the opcode card counts.
+F.PAGE       = (F.TOP | F.STEP) >>> 0;
 
 /* ── ERC-20 log topics ─────────────────────────────────────── */
 const TOPIC_TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
@@ -1565,7 +1568,7 @@ function _fmtEventBody(kind, data, codeBytes) {
       case 'Fee': {
         const [acc, coinbase, burn, tip, gas] = data;
         const hasTip = tip && tip !== '0x0000000000000000000000000000000000000000000000000000000000000000';
-        const total  = hasTip ? _fmtValue(`0x${(BigInt(burn) + BigInt(tip)).toString(16)}`) : _fmtValue(base);
+        const total  = hasTip ? _fmtValue(`0x${(BigInt(burn) + BigInt(tip)).toString(16)}`) : _fmtValue(burn);
         return [`${_lbl(acc)}  ${total}  (${_fmtNum(gas)} gas)`, null];
       }
       case 'Get': {
@@ -1894,11 +1897,11 @@ class App {
       let stream;
       const t0 = performance.now();
       if (withBlock) {
-        stream = await run_with_block(url, txn, F.TOP, this._fetches,
+        stream = await run_with_block(url, txn, F.PAGE, this._fetches,
           (i, total) => this.status.progress(i, total));
         this.status.show('Running…');
       } else {
-        stream = await run(url, txn, F.TOP, this._fetches);
+        stream = await run(url, txn, F.PAGE, this._fetches);
       }
       this._fetches = stream.fetches();
       await this._consume(stream, t0);
@@ -1926,7 +1929,7 @@ class App {
     history.replaceState(null, '', `?call=${encodeURIComponent(btoa(JSON.stringify(callJson)))}`);
 
     try {
-      const stream = await simulate(url, callJson, F.TOP);
+      const stream = await simulate(url, callJson, F.PAGE);
       await this._consume(stream);
     } catch (e) {
       console.error(e);
@@ -2210,11 +2213,11 @@ class AnalysisCard {
   }
 
   show(r) {
-    const { proxySwaps, ethChanges, erc20Transfers, erc20Approvals, erc721Transfers, forgedTransfers, fee } = r;
+    const { proxyUpgrades, ethChanges, erc20Transfers, erc20Approvals, erc721Transfers, forgedTransfers, fee } = r;
     const sections = [];
 
-    if (proxySwaps.length) {
-      sections.push(proxySwaps.map(s => `
+    if (proxyUpgrades.length) {
+      sections.push(proxyUpgrades.map(s => `
         <div class="an-row warn">
           <span class="an-label red">⚠ Proxy implementation replaced</span>
           <span class="an-addr">${_lbl(s.proxy) || _short(s.proxy)}</span>
