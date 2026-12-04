@@ -15,8 +15,8 @@ a cold start, summed (0.855–0.863 in three rounds; see "First runs" below; the
 at 0.86–0.87×). Its receipts and post-states match evm2's in every block on both. On a second
 machine, a 64-bit Arm server, the same blocks give **0.875×** (see "A second machine" under
 the `maxperf` table). Those figures are against the evm2 of reth 2.11.0, the
-newest release; against **evm2 1.0.0**, which is faster, it is **0.91×** on stable Rust and
-0.92× on nightly (see "Against evm2 1.0.0").
+newest release; against **evm2 1.0.0**, which is faster, it is **0.91–0.92×** on stable Rust
+and 0.92× on nightly, on both machines (see "Against evm2 1.0.0").
 
 The branch rests there for now. What is left, in the order to try it, is at the end, under
 "On `maxperf`: what to try next".
@@ -405,7 +405,21 @@ Every block of every run matched evm2's receipts and post-state.
   Rust, where evm2 dispatches by tail calls and yevm is compiled by the same nightly. In the
   rounds that alternate the two, evm2 took 22.8 and 22.9 s with tail calls against 23.5 and
   23.0 s with `match`: its nightly backend is worth 3% at most here.
-- **Not measured:** evm2's JIT, and Arm (the second machine was not reachable that day).
+- **Not measured:** evm2's JIT.
+
+The same on the Arm machine, built there from the pushed commit with the setup script (Rust
+1.100.1, and nightly 2026-11-28 for the last row); the same 1,000 blocks, three rounds that
+alternate the three builds:
+
+| evm2 | Rust | evm2's backend | yevm/evm2, first runs |
+|------|------|----------------|-----------|
+| 66687c1, as in reth 2.11.0 | 1.100.1 | packed | 0.865, 0.865, 0.865 (0.87) |
+| 1.0.0 | 1.100.1 | match | 0.919, 0.917, 0.917 (0.92) |
+| 1.0.0 | nightly (both engines) | tail calls | 0.923, 0.923, 0.923 (0.93) |
+
+Every block matched there too. The two machines agree within 0.005 on every row. evm2 took
+13.0 s on `packed`, 12.2 s on `match` and 12.2–12.3 s on tail calls: on Arm its nightly
+backend is no faster than `match`.
 
 ### What paid off
 
