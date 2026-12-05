@@ -421,6 +421,12 @@ Every block matched there too. The two machines agree within 0.005 on every row.
 13.0 s on `packed`, 12.2 s on `match` and 12.2–12.3 s on tail calls: on Arm its nightly
 backend is no faster than `match`.
 
+**Nearly all the history a node keeps,** in one pass on the Arm machine (75e4322, set up the
+same way, stable Rust): 26550637..26560301, 9,665 consecutive blocks with 2,958,466
+transactions and 293,418 Mgas. Every block's receipts and post-state match evm2 1.0.0's.
+yevm's time over evm2's is 0.906 summed (median block 0.91, tenth and ninetieth percentiles
+0.87 and 0.95); outside state reads evm2 executed 2,505 Mgas/s and yevm 2,766.
+
 ### What paid off
 
 - **Stack words written whole (f9f9934):** the processor's counters showed what no profile had.
