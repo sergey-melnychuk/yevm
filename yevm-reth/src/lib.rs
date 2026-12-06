@@ -68,6 +68,7 @@ use yevm_core::{
 use yevm_misc::buf::Buf;
 
 pub mod exec;
+pub mod held;
 pub mod pending;
 
 pub type Factory = ProviderFactory<NodeTypesWithDBAdapter<EthereumNode, DatabaseEnv>>;
