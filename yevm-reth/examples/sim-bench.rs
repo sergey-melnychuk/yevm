@@ -6,8 +6,8 @@
 //! (by up to ~35 blocks with `--engine.persistence-threshold 50` and
 //! 30 state-masking blocks). So both sides simulate block F+1 on state F:
 //! - A: a silt-cache `Store` fed from the silt feed and held at F (diffs
-//!   past F wait), misses over the lookup fast path pinned at F, JSON-RPC
-//!   as the fallback;
+//!   past F wait, reorg notices do not: `yevm_reth::held`), misses over the
+//!   lookup fast path pinned at F, JSON-RPC as the fallback;
 //! - B1: `RethDb` pinned at F.
 //!
 //! Each time the frontier moves, block F+1 runs: every transaction alone
@@ -17,6 +17,12 @@
 //! code is identical. One JSON line per transaction pair and per bundle
 //! pair goes to `--out`.
 //!
+//! Neither side is taken as the truth. The bundle is the block as the chain
+//! ran it, so each side's bundle outcomes are checked against the block's
+//! receipts from the datadir: when the sides differ, the step says which
+//! one the chain agrees with. (A transaction alone has no receipt to
+//! check: on chain it ran after the ones before it.)
+//!
 //! An example rather than a bin so it builds with the dev-dependency feature
 //! set the `eest`-profile test builds already compiled (a bin would rebuild
 //! much of reth's tree with different features).
@@ -25,21 +31,21 @@
 //!   sim-bench <datadir> [--feed 127.0.0.1:8585] [--lookup 127.0.0.1:8586]
 //!             [--rpc http://127.0.0.1:8545] [--steps 12] [--out sim-b1.jsonl]
 
-use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use silt_cache::Cache;
-use silt_cache::client::{Continuity, continuity};
 use silt_cache::fallback::{Fallback, HttpFallback};
 use silt_cache::lookup::{LookupClientConfig, LookupFallback};
 use silt_cache::sim::{Counted, Outcome, Reads, Sim, sim_bundle, sim_tx};
 use silt_cache::store::Store;
-use silt_wire::{BlockDiff, Frame, read_frame, write_frame};
+use silt_wire::{Frame, Word, read_frame, write_frame};
+use tokio::sync::mpsc::error::TryRecvError;
 use yevm_core::{call::Block, chain::Chain};
-use yevm_reth::RethDb;
+use yevm_reth::held::{Fed, Held};
+use yevm_reth::{RethDb, TxReceipt};
 
 struct Args {
     datadir: String,
@@ -102,19 +108,12 @@ fn store_counts(store: &Store) -> (u64, u64, u64) {
     )
 }
 
-/// What the feed task hands the main loop.
-enum Feed {
-    Diff(Box<BlockDiff>),
-    Reorg(u64, silt_wire::Word),
-    Gap,
-}
-
 /// Reads frames as they come so the feed connection never backs up while
 /// the main loop holds diffs past the frontier.
 async fn feed_task(
     addr: String,
     from: u64,
-    tx: tokio::sync::mpsc::UnboundedSender<Feed>,
+    tx: tokio::sync::mpsc::UnboundedSender<Fed>,
 ) -> eyre::Result<()> {
     let mut stream = tokio::net::TcpStream::connect(&addr).await?;
     let Some(Frame::Hello {
@@ -140,12 +139,12 @@ async fn feed_task(
     .await?;
     loop {
         let item = match read_frame(&mut stream).await? {
-            Some(Frame::Diff(diff)) => Feed::Diff(Box::new(diff)),
+            Some(Frame::Diff(diff)) => Fed::Diff(Box::new(diff)),
             Some(Frame::Reorg {
                 fork_number,
                 fork_hash,
-            }) => Feed::Reorg(fork_number, fork_hash),
-            Some(Frame::GapTooOld { .. }) => Feed::Gap,
+            }) => Fed::Reorg(fork_number, fork_hash),
+            Some(Frame::GapTooOld { .. }) => Fed::Gap,
             Some(Frame::Heartbeat { .. }) => continue,
             Some(other) => eyre::bail!("unexpected frame {other:?}"),
             None => eyre::bail!("feed closed"),
@@ -156,56 +155,77 @@ async fn feed_task(
     }
 }
 
-/// Applies held and incoming diffs up to `frontier`; later ones wait in
-/// `held`. Returns false if the feed is gone.
-async fn advance_to(
+/// How [`hold_at`] left the store.
+enum Hold {
+    /// At the block, with the hash the datadir has for it.
+    There,
+    /// Not there after 30 s without a frame that got it there.
+    Elsewhere,
+    FeedEnded,
+}
+
+/// Takes everything the feed has sent, then brings the store to block `frontier` as the
+/// datadir has it: `hash`. The frontier is minutes behind the feed, so a reorg notice for a
+/// block at or below it is already there to take; a store that is on another hash all the
+/// same waits for the frame that puts it right rather than simulate on a dropped block.
+async fn hold_at(
     frontier: u64,
+    hash: Word,
     store: &Store,
-    held: &mut VecDeque<BlockDiff>,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Feed>,
-) -> bool {
+    held: &mut Held,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Fed>,
+) -> Hold {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        while let Some(diff) = held.front() {
-            if diff.number > frontier {
-                return true;
-            }
-            let diff = held.pop_front().expect("front");
-            match continuity(store, &diff) {
-                Continuity::Stale => {}
-                Continuity::Break => {
-                    println!("break at {}: store dropped to cold", diff.number);
-                    store.clear();
-                    store.apply(&diff);
+        loop {
+            match rx.try_recv() {
+                Ok(frame) => {
+                    if let Some(dropped) = held.take(frame) {
+                        println!("{dropped}");
+                    }
                 }
-                Continuity::Extends | Continuity::Overlaps => store.apply(&diff),
-            }
-            if diff.number.is_multiple_of(8) {
-                store.evict(diff.number, silt_cache::DEFAULT_EVICT_AFTER_BLOCKS);
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Hold::FeedEnded,
             }
         }
-        if store.tip().is_some_and(|(n, _)| n >= frontier) {
-            return true;
+        for dropped in held.advance(frontier) {
+            println!("{dropped}");
         }
-        match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await {
-            Ok(Some(Feed::Diff(diff))) => held.push_back(*diff),
-            Ok(Some(Feed::Reorg(n, hash))) => {
-                held.retain(|d| d.number <= n);
-                if !store.rollback(n, hash) {
-                    println!("reorg to {n}: can't roll back; store dropped to cold");
-                    store.clear();
+        if store.tip() == Some((frontier, hash)) {
+            return Hold::There;
+        }
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(frame)) => {
+                if let Some(dropped) = held.take(frame) {
+                    println!("{dropped}");
                 }
             }
-            Ok(Some(Feed::Gap)) => {
-                println!("gap: store dropped to cold");
-                store.clear();
-            }
-            Ok(None) => return false,
-            Err(_) => {
-                println!("feed silent for 30 s while waiting for block {frontier}");
-                return true;
-            }
+            Ok(None) => return Hold::FeedEnded,
+            Err(_) => return Hold::Elsewhere,
         }
     }
+}
+
+/// Whether a bundle outcome is what the chain recorded for the transaction.
+fn agrees(outcome: &Outcome, receipt: &TxReceipt) -> bool {
+    match outcome {
+        Outcome::Done {
+            status, gas, logs, ..
+        } => {
+            (*status == 1) == receipt.success
+                && *gas == receipt.gas_used as i64
+                && *logs == receipt.logs
+        }
+        Outcome::Created { gas, logs, .. } => {
+            receipt.success && *gas == receipt.gas_used as i64 && *logs == receipt.logs
+        }
+        // The chain included it, so it ran.
+        Outcome::Failed(_) => false,
+    }
+}
+
+fn hex(word: &Word) -> String {
+    word.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn sim_json(sim: &Sim) -> serde_json::Value {
@@ -219,8 +239,9 @@ fn sim_json(sim: &Sim) -> serde_json::Value {
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
     let args = args()?;
-    // Opened once for the whole run: the read-only open replays the node's
-    // RocksDB WAL (GBs of reads), which the node feels.
+    // A read-only open replays the node's RocksDB WAL (GBs of reads), which
+    // the node feels. `RethDb::pin` does it again whenever the node's store
+    // has started a log file (about once an hour), or its view can go stale.
     println!("open start {} UTC (unix ms {})", utc_now(), now_ms());
     let reth = Counted::new(Arc::new(RethDb::latest(&args.datadir)?));
     println!("open end {} UTC (unix ms {})", utc_now(), now_ms());
@@ -244,7 +265,7 @@ async fn main() -> eyre::Result<()> {
         args.datadir, args.feed, args.lookup, args.rpc, args.steps, args.out
     );
 
-    let mut held = VecDeque::new();
+    let mut held = Held::new(store.clone());
     let (mut last, mut step) = (0u64, 0u64);
     while step < args.steps {
         reth.inner.refresh_provider()?;
@@ -253,25 +274,41 @@ async fn main() -> eyre::Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        if !advance_to(f, &store, &mut held, &mut rx).await {
-            eyre::bail!("feed ended: {:?}", feed.await);
-        }
-        if store.tip().map(|(n, _)| n) != Some(f) {
-            println!("store at {:?}, not at frontier {f}: skipping", store.tip());
-            last = f;
-            continue;
+        let mut hash = Word::default();
+        hash.copy_from_slice(Chain::head(&*reth.inner, f).await?.hash.as_ref());
+        match hold_at(f, hash, &store, &mut held, &mut rx).await {
+            Hold::There => {}
+            Hold::FeedEnded => eyre::bail!("feed ended: {:?}", feed.await),
+            Hold::Elsewhere => {
+                let at = store
+                    .tip()
+                    .map(|(n, hash)| format!("{n} (0x{})", hex(&hash)));
+                println!(
+                    "store at {at:?}, not at frontier {f} (0x{}): skipping",
+                    hex(&hash)
+                );
+                last = f;
+                continue;
+            }
         }
         last = f;
         step += 1;
         let n = f + 1;
+        let (reopens, t) = (reth.inner.reopens(), Instant::now());
         reth.inner.pin(n)?;
+        if reth.inner.reopens() != reopens {
+            println!(
+                "reth: the node's RocksDB store started a log file, datadir reopened in {:.1} s",
+                t.elapsed().as_secs_f64()
+            );
+        }
         let block: Block = Chain::block(&*reth.inner, n).await?;
         let head = &block.head;
         let behind = store.tip().map(|(t, _)| t).unwrap_or(f);
         println!(
             "step {step}: block {n} on state {f} ({} txs, {} diffs held, store at {behind})",
             block.txs.len(),
-            held.len()
+            held.waiting()
         );
 
         let (mut same, mut differ) = (0usize, 0usize);
@@ -321,20 +358,83 @@ async fn main() -> eyre::Result<()> {
             (a, b)
         };
         let (h1, m1, p1) = store_counts(&store);
+        // The chain's own record of the block, if the datadir still has all of it.
+        let receipts = reth
+            .inner
+            .receipts(n)?
+            .filter(|receipts| receipts.len() == block.txs.len());
+        let wrong = |outcomes: &[Outcome]| {
+            receipts.as_ref().map(|receipts| {
+                let disagree =
+                    |(outcome, receipt): &(&Outcome, &TxReceipt)| !agrees(outcome, receipt);
+                outcomes.iter().zip(receipts).filter(disagree).count()
+            })
+        };
+        let (silt_wrong, reth_wrong) = (wrong(&a.0), wrong(&b.0));
+        // Every transaction on which the sides differ or the chain disagrees with one.
+        let odd: Vec<_> = (0..block.txs.len())
+            .filter(|&i| {
+                a.0[i] != b.0[i]
+                    || receipts.as_ref().is_some_and(|receipts| {
+                        !agrees(&a.0[i], &receipts[i]) || !agrees(&b.0[i], &receipts[i])
+                    })
+            })
+            .collect();
+        for &i in odd.iter().take(8) {
+            let chain = receipts
+                .as_ref()
+                .map_or("no receipt".to_string(), |receipts| {
+                    let TxReceipt {
+                        success,
+                        gas_used,
+                        logs,
+                    } = receipts[i];
+                    format!("status {} gas {gas_used} logs {logs}", success as u8)
+                });
+            println!(
+                "BUNDLE block {n} tx {i}: silt {} | reth {} | chain {chain}",
+                a.0[i], b.0[i]
+            );
+        }
+        let odd_json: Vec<_> = odd
+            .iter()
+            .take(64)
+            .map(|&i| {
+                let chain = receipts.as_ref().map(|receipts| {
+                    serde_json::json!({
+                        "success": receipts[i].success,
+                        "gas": receipts[i].gas_used,
+                        "logs": receipts[i].logs,
+                    })
+                });
+                serde_json::json!({
+                    "i": i, "hash": block.txs[i].tx.hash.to_string(),
+                    "silt": a.0[i].to_string(), "reth": b.0[i].to_string(), "chain": chain,
+                })
+            })
+            .collect();
         let line = serde_json::json!({
             "kind": "bundle", "block": n, "step": step, "txs": block.txs.len(),
             "order": if silt_first { "ab" } else { "ba" }, "t_ms": t_ms, "same": a.0 == b.0,
             "silt": {"us": a.1.as_secs_f64() * 1e6, "reads": reads_json(&a.2)},
             "reth": {"us": b.1.as_secs_f64() * 1e6, "reads": reads_json(&b.2)},
             "hits": h1 - h0, "misses": m1 - m0, "prefetched": p1 - p0,
+            "silt_wrong": silt_wrong, "reth_wrong": reth_wrong,
+            "odd": odd.len(), "odd_txs": odd_json,
         });
         writeln!(out, "{line}")?;
         out.flush()?;
         // Don't hold the pinned state's MDBX read transaction while waiting
         // for the next frontier (minutes).
         reth.inner.unpin();
+        let against = match (silt_wrong, reth_wrong) {
+            (Some(silt), Some(reth)) => {
+                format!("against receipts: silt {silt} wrong, reth {reth} wrong")
+            }
+            _ => "no receipts".to_string(),
+        };
         println!(
-            "step {step} ({} UTC): {same} same, {differ} differ | bundle silt {:.1} ms ({} reads) vs reth {:.1} ms ({} reads), same {}",
+            "step {step} ({} UTC): {same} same, {differ} differ | bundle silt {:.1} ms ({} reads) vs reth {:.1} ms ({} reads), same {} | {against}",
             utc_now(),
             a.1.as_secs_f64() * 1e3,
             a.2.total(),
