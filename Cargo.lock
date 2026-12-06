@@ -14269,6 +14269,7 @@ dependencies = [
  "libc",
  "reth-chainspec",
  "reth-db",
+ "reth-db-common",
  "reth-ethereum",
  "reth-ethereum-forks",
  "reth-ethereum-primitives",

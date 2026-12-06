@@ -637,8 +637,8 @@ fn main() -> eyre::Result<()> {
         let db = RethDb::latest(datadir)?;
         let (from, to) = (from.parse()?, to.parse()?);
         return match std::env::var("EXEC_BLOCK_ONLY") {
-            Ok(engine) => alone(db.factory(), from, to, &engine),
-            Err(_) => range(db.factory(), from, to),
+            Ok(engine) => alone(&db.factory()?, from, to, &engine),
+            Err(_) => range(&db.factory()?, from, to),
         };
     }
     let number: u64 = blocks.parse()?;
@@ -649,7 +649,7 @@ fn main() -> eyre::Result<()> {
         .unwrap_or(10);
 
     let db = RethDb::latest(datadir)?;
-    let factory = db.factory();
+    let factory = &db.factory()?;
     let block = factory
         .provider()?
         .recovered_block(number.into(), TransactionVariant::WithHash)?
