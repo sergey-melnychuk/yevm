@@ -947,7 +947,7 @@ impl Executor {
             mode,
             None,
             None,
-            tx.chain_id.to(),
+            chain_id.to(),
             effective_gas_price,
             &tx.blob_versioned_hashes,
             state,
@@ -1293,7 +1293,7 @@ impl Executor {
                         &mut self.callstack,
                         &frame_head,
                         code,
-                        tx.chain_id.to(),
+                        chain_id.to(),
                         self.effective_gas_price,
                         &tx.blob_versioned_hashes,
                         state,
@@ -1596,7 +1596,7 @@ impl Executor {
                         mode,
                         callee_code,
                         Some(&parent),
-                        tx.chain_id.to(),
+                        chain_id.to(),
                         self.effective_gas_price,
                         &tx.blob_versioned_hashes,
                         state,
@@ -2258,6 +2258,50 @@ mod tests {
             cache.storage(&CONTRACT, &Int::ZERO),
             Some(Int::from(78_998u64))
         );
+    }
+
+    /// A legacy transaction signed without a chain id (before EIP-155) has none of its own:
+    /// CHAINID answers with the id of the chain it runs on, as for any other transaction.
+    #[tokio::test]
+    async fn chainid_of_a_transaction_without_a_chain_id_is_the_chains() {
+        // CHAINID PUSH1 0 SSTORE STOP
+        const STORE_CHAINID: [u8; 5] = [0x46, 0x60, 0x00, 0x55, 0x00];
+        let call = Call {
+            by: acc("0x00000000000000000000000000000000000000a5"),
+            to: Some(CONTRACT),
+            gas: 100_000,
+            eth: Int::ZERO,
+            data: Buf::default(),
+        };
+        let tx = Tx {
+            chain_id: 0u64.into(),
+            nonce: Int::ZERO,
+            gas_price: Int::ZERO,
+            max_fee_per_gas: Int::ZERO,
+            max_priority_fee_per_gas: Int::ZERO,
+            access_list: vec![],
+            authorization_list: vec![],
+            blob_versioned_hashes: vec![],
+            max_fee_per_blob_gas: None,
+            hash: Int::ZERO,
+            index: Int::ZERO,
+        };
+        let head = Head {
+            number: 1u64.into(),
+            gas_limit: Int::from(1_000_000u64),
+            ..Head::default()
+        };
+        let mut cache = Cache::new();
+        cache.set_chain_id(5);
+        cache.set_journal_only(true);
+
+        Executor::new(call)
+            .with_max_steps(None)
+            .run(&tx, &head, &mut cache, &OneContract(&STORE_CHAINID))
+            .await
+            .unwrap();
+
+        assert_eq!(cache.storage(&CONTRACT, &Int::ZERO), Some(Int::from(5u64)));
     }
 
     /// A PUSH that runs past the end of the code pushes zero-padded bytes and stops execution,
