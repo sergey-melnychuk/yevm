@@ -6,7 +6,7 @@
 //! (by up to ~35 blocks with `--engine.persistence-threshold 50` and
 //! 30 state-masking blocks). So both sides simulate block F+1 on state F:
 //! - A: a silt-cache `Store` fed from the silt feed and held at F (diffs
-//!   past F wait, reorg notices do not: `yevm_reth::held`), misses over the
+//!   past F wait, reorg notices do not: `silt_cache::held`), misses over the
 //!   lookup fast path pinned at F, JSON-RPC as the fallback;
 //! - B1: `RethDb` pinned at F.
 //!
@@ -38,13 +38,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use silt_cache::Cache;
 use silt_cache::fallback::{Fallback, HttpFallback};
+use silt_cache::held::Held;
 use silt_cache::lookup::{LookupClientConfig, LookupFallback};
 use silt_cache::sim::{Counted, Outcome, Reads, Sim, sim_bundle, sim_tx};
 use silt_cache::store::Store;
 use silt_wire::{Frame, Word, read_frame, write_frame};
 use tokio::sync::mpsc::error::TryRecvError;
 use yevm_core::{call::Block, chain::Chain};
-use yevm_reth::held::{Fed, Held};
 use yevm_reth::{RethDb, TxReceipt};
 
 struct Args {
@@ -113,7 +113,7 @@ fn store_counts(store: &Store) -> (u64, u64, u64) {
 async fn feed_task(
     addr: String,
     from: u64,
-    tx: tokio::sync::mpsc::UnboundedSender<Fed>,
+    tx: tokio::sync::mpsc::UnboundedSender<Frame>,
 ) -> eyre::Result<()> {
     let mut stream = tokio::net::TcpStream::connect(&addr).await?;
     let Some(Frame::Hello {
@@ -138,18 +138,13 @@ async fn feed_task(
     )
     .await?;
     loop {
-        let item = match read_frame(&mut stream).await? {
-            Some(Frame::Diff(diff)) => Fed::Diff(Box::new(diff)),
-            Some(Frame::Reorg {
-                fork_number,
-                fork_hash,
-            }) => Fed::Reorg(fork_number, fork_hash),
-            Some(Frame::GapTooOld { .. }) => Fed::Gap,
+        let frame = match read_frame(&mut stream).await? {
+            Some(frame @ (Frame::Diff(_) | Frame::Reorg { .. } | Frame::GapTooOld { .. })) => frame,
             Some(Frame::Heartbeat { .. }) => continue,
             Some(other) => eyre::bail!("unexpected frame {other:?}"),
             None => eyre::bail!("feed closed"),
         };
-        if tx.send(item).is_err() {
+        if tx.send(frame).is_err() {
             return Ok(());
         }
     }
@@ -173,14 +168,14 @@ async fn hold_at(
     hash: Word,
     store: &Store,
     held: &mut Held,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Fed>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Frame>,
 ) -> Hold {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         loop {
             match rx.try_recv() {
                 Ok(frame) => {
-                    if let Some(dropped) = held.take(frame) {
+                    if let Ok(Some(dropped)) = held.take(frame) {
                         println!("{dropped}");
                     }
                 }
@@ -196,7 +191,7 @@ async fn hold_at(
         }
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(frame)) => {
-                if let Some(dropped) = held.take(frame) {
+                if let Ok(Some(dropped)) = held.take(frame) {
                     println!("{dropped}");
                 }
             }
