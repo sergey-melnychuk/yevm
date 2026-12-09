@@ -27,11 +27,15 @@
 
 use alloy_consensus::Header;
 use alloy_eips::Decodable2718;
-use alloy_primitives::{Bytes, U256};
+use alloy_primitives::Bytes;
 use alloy_rpc_types_engine::ExecutionData;
 use core::convert::Infallible;
 use evm2::{BaseEvmTypes, evm::DynDatabase};
 use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks};
+use reth_ethereum::node::{
+    api::{FullNodeTypes, NodeTypes},
+    builder::{BuilderContext, components::ExecutorBuilder},
+};
 use reth_ethereum_forks::Hardforks;
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt, TransactionSigned};
 use reth_evm::{
@@ -43,7 +47,6 @@ use reth_evm_ethereum::{
 };
 use reth_primitives_traits::{SealedBlock, SealedHeader, SignedTransaction};
 use reth_storage_errors::any::AnyError;
-use silt_node::reads::ReadTouchSink;
 use std::sync::Arc;
 
 mod convert;
@@ -56,21 +59,16 @@ pub use evm::{YEVM_SPEC, YevmError, YevmEvm};
 mod executor;
 pub use executor::YevmBlockExecutor;
 
-mod reads;
-
 /// Creates [`YevmBlockExecutor`]s and [`YevmEvm`]s.
 #[derive(Debug)]
 pub struct YevmBlockExecutorFactory<C = ChainSpec> {
     chain_spec: Arc<C>,
-    /// Where the engine's EVMs file what each block read (silt PLAN D13/D16).
-    reads: Option<Arc<ReadTouchSink>>,
 }
 
 impl<C> Clone for YevmBlockExecutorFactory<C> {
     fn clone(&self) -> Self {
         Self {
             chain_spec: self.chain_spec.clone(),
-            reads: self.reads.clone(),
         }
     }
 }
@@ -78,10 +76,7 @@ impl<C> Clone for YevmBlockExecutorFactory<C> {
 impl<C> YevmBlockExecutorFactory<C> {
     /// Creates a factory for the given chain.
     pub const fn new(chain_spec: Arc<C>) -> Self {
-        Self {
-            chain_spec,
-            reads: None,
-        }
+        Self { chain_spec }
     }
 }
 
@@ -124,18 +119,6 @@ where
     where
         DB: DynDatabase + 'a,
     {
-        // silt D16: the EVM the engine executes an announced payload with (the next one created
-        // on the thread after `context_for_payload`) reads through a [`reads::Recording`], which
-        // files every account and slot it loads, with its value, when the EVM drops at the end
-        // of the block. Every other EVM (RPC, payload building, the pool worker) holds no ticket.
-        if let Some(sink) = &self.reads
-            && let Some(ticket) = ReadTouchSink::claim_ticket()
-        {
-            if evm_env.block.number == U256::from(ticket.number) {
-                return YevmEvm::new(reads::Recording::new(db, sink.clone(), ticket), evm_env);
-            }
-            sink.mismatched();
-        }
         YevmEvm::new(db, evm_env)
     }
 }
@@ -174,13 +157,22 @@ impl<C> YevmEvmConfig<C> {
             eth: EthEvmConfig::new(chain_spec),
         }
     }
+}
 
-    /// Files, for every payload the engine executes, the accounts and slots the block read,
-    /// with their values, in `sink`, keyed by the block's (number, hash): silt's read touches
-    /// (silt PLAN D13/D15/D16).
-    pub fn with_read_touches(mut self, sink: Arc<ReadTouchSink>) -> Self {
-        self.executor_factory.reads = Some(sink);
-        self
+/// Puts [`YevmEvmConfig`] in an Ethereum node, in place of reth's own executor:
+/// `EthereumNode::components().executor(YevmExecutorBuilder::default())`.
+#[derive(Debug, Default, Clone, Copy)]
+#[non_exhaustive]
+pub struct YevmExecutorBuilder;
+
+impl<Node> ExecutorBuilder<Node> for YevmExecutorBuilder
+where
+    Node: FullNodeTypes<Types: NodeTypes<ChainSpec = ChainSpec, Primitives = EthPrimitives>>,
+{
+    type EVM = YevmEvmConfig;
+
+    async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
+        Ok(YevmEvmConfig::new(ctx.chain_spec()))
     }
 }
 
@@ -221,9 +213,6 @@ where
     where
         Self: 'a,
     {
-        // A block the engine didn't get as a payload (synced, replayed): no read touches, and
-        // no ticket left over.
-        ReadTouchSink::clear_ticket();
         self.eth.context_for_block(block)
     }
 
@@ -248,12 +237,6 @@ where
         &self,
         payload: &'a ExecutionData,
     ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
-        // silt D16: only the engine's own executions file read touches, so the node's RPC
-        // (eth_simulateV1 on the same parent, with overrides) can't add any. The EVM created
-        // next on this thread executes this payload and claims the ticket.
-        if let Some(sink) = &self.executor_factory.reads {
-            sink.expect(payload.block_number(), payload.block_hash().0);
-        }
         self.eth.context_for_payload(payload)
     }
 

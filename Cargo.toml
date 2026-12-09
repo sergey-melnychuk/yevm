@@ -8,6 +8,7 @@ members = [
     "yevm-gate",
     "yevm-lens",
     "yevm-misc",
+    "yevm-node",
     "yevm-reth",
     "yevm-test",
     "yevm-wasm",
@@ -38,9 +39,10 @@ lto = false
 codegen-units = 16
 incremental = false
 
-# reth v2.11.0's fastest build (its `release` with fat LTO and one codegen unit), spelled out, as
-# silt has it: to compare the yevm node with stock reth or silt-exex built the same way,
-# `cargo build -p yevm-reth --profile maxperf --bin node`. Unlike yevm's `release`, it unwinds.
+# reth v2.11.0's fastest build (its `release` with fat LTO and one codegen unit), spelled out: to
+# compare a yevm node with stock reth built the same way,
+# `cargo build -p yevm-reth --profile maxperf --bin node`, or with silt installed,
+# `cargo build -p yevm-node --profile maxperf --bin yevm-node`. Unlike yevm's `release`, it unwinds.
 [profile.maxperf]
 inherits = "release"
 opt-level = 3
@@ -85,8 +87,3 @@ reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev
 reth-rpc-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
 reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
 #librocksdb-sys = { path = "/home/work/.local/share/rocksdb-patched-vendors/librocksdb-sys-0.17.3+10.4.2" }
-
-# silt PLAN M6: silt-cache's yevm adapter (a git dependency on this repo) and
-# yevm-reth must see one `yevm` crate, so one `Chain` trait.
-[patch."https://github.com/sergey-melnychuk/yevm.git"]
-yevm = { path = "yevm" }

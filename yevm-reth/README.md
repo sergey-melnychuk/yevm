@@ -21,6 +21,11 @@ only blocks after the snap target are executed. Only the `node` command uses yev
 commands that execute blocks on their own (`re-execute`, `stage run`, `import`) still run
 evm2. See the `exec` module docs for the other limitations.
 
+The executor goes in through reth's node builder (`exec::YevmExecutorBuilder`), and this node
+installs nothing else. The same node with [silt](https://github.com/sergey-melnychuk/silt)
+installed, and the tools that run yevm on silt's state, are in the `yevm-node` crate; nothing
+here depends on silt.
+
 ## 1. What yevm can read, and how far behind the head it is
 
 reth ≥ 2.10 persists blocks in batches, and by default it delays the state writes for the
@@ -136,7 +141,8 @@ match. A mismatch shows up as decode panics, e.g.
 
 1. Find the node's version: `./bin/silt-exex --version` (note the commit SHA). Ignore
    `~/.cargo/bin/reth`, which is an unrelated old install.
-2. Set the same tag on every `reth-*` dependency in `yevm-reth/Cargo.toml`.
+2. Set the same tag on every `reth-*` dependency in `yevm-reth/Cargo.toml` and
+   `yevm-node/Cargo.toml`. yevm-node also needs a silt rev built on that tag (its README).
 3. **Re-sync the `[patch]` sections** in the workspace `Cargo.toml` from reth's own
    workspace `Cargo.toml` at that tag (currently `evm2`/`evm2-inspectors` and the
    `reth-core` crates). Cargo doesn't apply a dependency's patches; if these are stale you

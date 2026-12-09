@@ -6,15 +6,16 @@
 //! (by up to ~35 blocks with `--engine.persistence-threshold 50` and
 //! 30 state-masking blocks). So both sides simulate block F+1 on state F:
 //! - A: a silt-cache `Store` fed from the silt feed and held at F (diffs
-//!   past F wait, reorg notices do not: `silt_cache::held`), misses over the
-//!   lookup fast path pinned at F, JSON-RPC as the fallback;
+//!   past F wait, reorg notices do not: `silt_cache::held`), read through
+//!   [`SiltChain`], misses over the lookup fast path pinned at F, JSON-RPC
+//!   as the fallback;
 //! - B1: `RethDb` pinned at F.
 //!
 //! Each time the frontier moves, block F+1 runs: every transaction alone
 //! (A and B alternate, swapping which goes first), then the whole block
 //! as a bundle on each side. Both sides run the same transactions (read
-//! once from the datadir) through silt-cache's `sim` module, so the timing
-//! code is identical. One JSON line per transaction pair and per bundle
+//! once from the datadir) through [`yevm_node::sim`], so the timing code is
+//! identical. One JSON line per transaction pair and per bundle
 //! pair goes to `--out`.
 //!
 //! Neither side is taken as the truth. The bundle is the block as the chain
@@ -23,11 +24,7 @@
 //! one the chain agrees with. (A transaction alone has no receipt to
 //! check: on chain it ran after the ones before it.)
 //!
-//! An example rather than a bin so it builds with the dev-dependency feature
-//! set the `eest`-profile test builds already compiled (a bin would rebuild
-//! much of reth's tree with different features).
-//!
-//! Usage (`cargo build --profile eest -p yevm-reth --example sim-bench`):
+//! Usage (`cargo build --profile eest -p yevm-node --bin sim-bench`):
 //!   sim-bench <datadir> [--feed 127.0.0.1:8585] [--lookup 127.0.0.1:8586]
 //!             [--rpc http://127.0.0.1:8545] [--steps 12] [--out sim-b1.jsonl]
 
@@ -40,11 +37,12 @@ use silt_cache::Cache;
 use silt_cache::fallback::{Fallback, HttpFallback};
 use silt_cache::held::Held;
 use silt_cache::lookup::{LookupClientConfig, LookupFallback};
-use silt_cache::sim::{Counted, Outcome, Reads, Sim, sim_bundle, sim_tx};
 use silt_cache::store::Store;
 use silt_wire::{Frame, Word, read_frame, write_frame};
 use tokio::sync::mpsc::error::TryRecvError;
 use yevm_core::{call::Block, chain::Chain};
+use yevm_node::chain::SiltChain;
+use yevm_node::sim::{Counted, Outcome, Reads, Sim, sim_bundle, sim_tx};
 use yevm_reth::{RethDb, TxReceipt};
 
 struct Args {
@@ -246,7 +244,10 @@ async fn main() -> eyre::Result<()> {
         rpc,
     ));
     let store = Arc::new(Store::new(256));
-    let silt = Counted::new(Cache::from_store(store.clone(), fallback));
+    let silt = Counted::new(Arc::new(SiltChain::new(Cache::from_store(
+        store.clone(),
+        fallback,
+    ))));
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args.out)?);
     let chain_id = Chain::chain_id(&*reth.inner).await?;
 

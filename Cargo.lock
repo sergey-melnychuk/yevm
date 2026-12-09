@@ -11734,7 +11734,7 @@ dependencies = [
 [[package]]
 name = "silt-cache"
 version = "0.1.0"
-source = "git+https://github.com/sergey-melnychuk/silt.git?rev=896a7c584605e0b21440151ed7d3b549e6f7b449#896a7c584605e0b21440151ed7d3b549e6f7b449"
+source = "git+https://github.com/sergey-melnychuk/silt.git?rev=66f6c4124ff6e498c563debc1a19838978082d15#66f6c4124ff6e498c563debc1a19838978082d15"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -11746,13 +11746,12 @@ dependencies = [
  "tiny-keccak",
  "tokio",
  "tracing",
- "yevm",
 ]
 
 [[package]]
 name = "silt-node"
 version = "0.1.0"
-source = "git+https://github.com/sergey-melnychuk/silt.git?rev=896a7c584605e0b21440151ed7d3b549e6f7b449#896a7c584605e0b21440151ed7d3b549e6f7b449"
+source = "git+https://github.com/sergey-melnychuk/silt.git?rev=66f6c4124ff6e498c563debc1a19838978082d15#66f6c4124ff6e498c563debc1a19838978082d15"
 dependencies = [
  "alloy-eips 2.5.0",
  "alloy-primitives",
@@ -11773,7 +11772,7 @@ dependencies = [
 [[package]]
 name = "silt-wire"
 version = "0.1.0"
-source = "git+https://github.com/sergey-melnychuk/silt.git?rev=896a7c584605e0b21440151ed7d3b549e6f7b449#896a7c584605e0b21440151ed7d3b549e6f7b449"
+source = "git+https://github.com/sergey-melnychuk/silt.git?rev=66f6c4124ff6e498c563debc1a19838978082d15#66f6c4124ff6e498c563debc1a19838978082d15"
 dependencies = [
  "eyre",
  "postcard",
@@ -14250,6 +14249,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "yevm-node"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "async-trait",
+ "eyre",
+ "futures",
+ "libc",
+ "reqwest",
+ "reth-ethereum",
+ "reth-ethereum-primitives",
+ "serde_json",
+ "silt-cache",
+ "silt-node",
+ "silt-wire",
+ "tokio",
+ "tracing",
+ "yevm-base",
+ "yevm-core",
+ "yevm-misc",
+ "yevm-reth",
+]
+
+[[package]]
 name = "yevm-reth"
 version = "0.1.0"
 dependencies = [
@@ -14265,8 +14290,6 @@ dependencies = [
  "evm2",
  "eyre",
  "foldhash 0.2.0",
- "futures",
- "libc",
  "reth-chainspec",
  "reth-db",
  "reth-db-common",
@@ -14284,9 +14307,6 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde",
  "serde_json",
- "silt-cache",
- "silt-node",
- "silt-wire",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

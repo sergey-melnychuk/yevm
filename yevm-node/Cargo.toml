@@ -1,0 +1,61 @@
+[package]
+name = "yevm-node"
+version = "0.1.0"
+edition = "2024"
+description = "yevm and silt together: a reth node that executes with yevm and carries silt, and the tools that run yevm on silt's state."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sergey-melnychuk/yevm"
+publish = false
+
+# The one crate here that knows silt. yevm-reth is yevm as a reth executor and has no silt in
+# its tree; silt extends a reth node and has no yevm in its tree.
+[dependencies]
+yevm-base.workspace = true
+yevm-core.workspace = true
+yevm-misc.workspace = true
+yevm-reth = { path = "../yevm-reth", default-features = false }
+eyre.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+# `silt-replay` reads receipts over JSON-RPC.
+reqwest.workspace = true
+alloy-primitives = { version = "1.5", default-features = false }
+alloy-consensus = { version = "2.3", default-features = false }
+alloy-eips = { version = "2.3", default-features = false }
+tokio = { version = "1.50.0", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+# The pool worker and the sim worker lower their own thread's priority.
+libc = "0.2"
+tracing = "0.1"
+
+# The reth rev yevm-reth pins (its Cargo.toml): one binary can't mix reth versions.
+reth-ethereum = { git = "https://github.com/paradigmxyz/reth", rev = "b9abbcc1b982755baa9021e6874e2e58936ca65f", features = ["node", "cli", "exex"] }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", rev = "b9abbcc1b982755baa9021e6874e2e58936ca65f", features = ["std"] }
+
+# silt: the state-diff feed, binary lookups and proofs, and `silt_multiproof` (silt-node, installed
+# into the `yevm-node` bin), and its consumer side (silt-cache, silt-wire) for the tools. One rev
+# for the three. silt-node must build against the reth rev above: silt pins it too, so a reth bump
+# lands in silt first and this rev follows.
+silt-node = { git = "https://github.com/sergey-melnychuk/silt.git", rev = "66f6c4124ff6e498c563debc1a19838978082d15" }
+silt-cache = { git = "https://github.com/sergey-melnychuk/silt.git", rev = "66f6c4124ff6e498c563debc1a19838978082d15" }
+silt-wire = { git = "https://github.com/sergey-melnychuk/silt.git", rev = "66f6c4124ff6e498c563debc1a19838978082d15" }
+
+# yevm-reth's features, which are stock reth's defaults: so the `yevm-node` bin, yevm-reth's plain
+# `node` and silt-exex built with the same profile differ only in what they add to stock reth.
+[features]
+default = [
+    "jemalloc",
+    "otlp",
+    "js-tracer",
+    "keccak-cache-global",
+    "asm-keccak",
+    "gmp",
+    "portable",
+]
+jemalloc = ["yevm-reth/jemalloc"]
+otlp = ["yevm-reth/otlp"]
+js-tracer = ["yevm-reth/js-tracer"]
+keccak-cache-global = ["yevm-reth/keccak-cache-global"]
+asm-keccak = ["yevm-reth/asm-keccak"]
+gmp = ["yevm-reth/gmp"]
+portable = ["yevm-reth/portable"]

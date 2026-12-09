@@ -75,7 +75,6 @@ use yevm_core::{
 use yevm_misc::buf::Buf;
 
 pub mod exec;
-pub mod pending;
 
 pub type Factory = ProviderFactory<NodeTypesWithDBAdapter<EthereumNode, DatabaseEnv>>;
 pub type Provider =
@@ -758,7 +757,7 @@ impl Chain for RethDb {
 
 /// A `Chain` over one state view from a live provider: inside the node,
 /// `state_by_block_hash(parent)` from its `BlockchainProvider`, which
-/// layers the in-memory blocks over the database (silt PLAN M6, T6.4).
+/// layers the in-memory blocks over the database.
 /// State reads are the same code as [`RethDb`]'s; headers (`BLOCKHASH`)
 /// come from the same provider. `block` is not supported: simulations
 /// don't ask for whole blocks.
@@ -821,12 +820,6 @@ where
         Ok(self.chain_id)
     }
 }
-
-/// A local database has nothing to fetch ahead (silt PLAN M6): reads are
-/// cheap page lookups, taken on demand.
-impl silt_cache::sim::Prefetch for RethDb {}
-
-impl<P: Send + Sync> silt_cache::sim::Prefetch for StateChain<P> {}
 
 #[cfg(test)]
 mod tests {

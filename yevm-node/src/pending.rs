@@ -32,7 +32,7 @@ use yevm_core::{
 };
 use yevm_misc::buf::Buf;
 
-use crate::{StateChain, yevm_tx};
+use yevm_reth::{StateChain, yevm_tx};
 
 /// Most pool transactions run per head.
 pub const MAX_TXS_PER_PASS: usize = 2_000;
