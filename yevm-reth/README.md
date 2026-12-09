@@ -86,7 +86,7 @@ In `start.sh`, add the flags to the `node` command:
 
 ```sh
 nohup ./bin/silt-exex node \
-    --datadir /home/work/Temp/reth-node/datadir \
+    --datadir <datadir> \
     --chain mainnet \
     --minimal \
     --engine.persistence-threshold 2 \
@@ -116,7 +116,7 @@ frontier and re-executes the rest. This is automatic but takes a few minutes. Do
 prints the three heights from section 1:
 
 ```sh
-RETH_DATADIR=/home/work/Temp/reth-node/datadir YEVM_RPC_URL=http://127.0.0.1:8545/ \
+RETH_DATADIR=<datadir> YEVM_RPC_URL=http://localhost:8545/ \
   cargo run --release -p yevm-reth --bin verify -- 0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc 8
 ```
 
@@ -130,7 +130,7 @@ correctness, replay the same block in RPC mode against the local node. Both yevm
 then read state over RPC, and results are checked against receipts:
 
 ```sh
-YEVM_RPC_URL=http://127.0.0.1:8545/ ./target/release/replay <block>
+YEVM_RPC_URL=http://localhost:8545/ ./target/release/replay <block>
 ```
 
 ## 5. Upgrading reth (node and yevm-reth must match)
